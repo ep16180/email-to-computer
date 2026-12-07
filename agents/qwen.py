@@ -23,7 +23,7 @@ from core.config import (ALLOWED_SENDERS, AGENT_CWD, APPROVAL_MODE,
                          APPROVAL_TIMEOUT, APPROVAL_TOOLS, APPROVALS_DIR,
                          ATTACHMENT_DIR, CFG, FAILED_LABEL,
                          MAX_SEND_ATTEMPTS, PERMISSION_MODE, PROCESSED_LABEL,
-                         PROGRESS_UPDATES, QWEN_TIMEOUT)
+                         PROGRESS_UPDATES, QWEN_TIMEOUT, ROOT)
 
 log = logging.getLogger("email-agent")
 
@@ -138,8 +138,9 @@ def write_approval_settings():
             "name": "email-approval-gate",
         }],
     }]}}
-    APPROVALS_DIR.mkdir(parents=True, exist_ok=True)
-    path = APPROVALS_DIR / "hook_settings.json"
+    # NOT in APPROVALS_DIR: the approvals manager globs that dir for request
+    # files and would treat this config as a bogus approval request
+    path = ROOT / "approval_settings.json"
     path.write_text(json.dumps(settings))
     return path
 

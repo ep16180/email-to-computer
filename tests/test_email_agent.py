@@ -479,10 +479,11 @@ with tempfile.TemporaryDirectory() as td:
 # ---------- write_approval_settings ----------
 print("[approval settings injection]")
 with tempfile.TemporaryDirectory() as td:
-    orig_dir = qwen.APPROVALS_DIR
-    qwen.APPROVALS_DIR = Path(td)
+    orig_root = qwen.ROOT
+    qwen.ROOT = Path(td)
     path = qwen.write_approval_settings()
-    qwen.APPROVALS_DIR = orig_dir
+    qwen.ROOT = orig_root
+    check("settings land outside the approvals dir", path.parent == Path(td))
     settings = json.loads(path.read_text())
     hook = settings["hooks"]["PreToolUse"][0]
     check("matcher covers gated tools",
@@ -541,6 +542,9 @@ with tempfile.TemporaryDirectory() as td:
     svc4 = FakeSvc4()
     mgr = ApprovalsManager(svc4, LABELS, "ethpen077@fusdk12.net", "Subj", "t1",
                            "<mid>", "<ref>", tdp, 600, poll_interval=0.05)
+    # stray non-request JSON must be ignored (regression: hook config once
+    # lived in this dir and got emailed as a bogus approval request)
+    (tdp / "hook_settings.json").write_text(json.dumps({"hooks": {}}))
     # request file appears -> approval email goes out
     (tdp / "req1.json").write_text(json.dumps(
         {"request_id": "req1", "tool_name": "Bash",
