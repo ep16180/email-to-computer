@@ -1,0 +1,58 @@
+"""Shared configuration, runtime paths, and constants.
+
+Everything generic that modules need: where state lives on disk, what the
+daemon is allowed to do, and the security gate (ALLOWED_SENDERS). No Gmail
+API knowledge and no agent knowledge live here.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG_FILE = ROOT / "config.json"
+SESSIONS_FILE = ROOT / "sessions.json"
+ATTACHMENT_DIR = ROOT / "attachments"
+PROCESSED_LABEL = "QwenProcessed"
+
+DEFAULTS = {
+    "allowed_senders": [],       # required: addresses allowed to command the agent
+    "from_address": None,        # optional; Gmail fills the authenticated sender if unset
+    "poll_seconds": 10,
+    "agent_cwd": "~/email-agent-workspace",
+    "permission_mode": "bypass_permissions",
+    "qwen_bin": "qwen",
+    "qwen_timeout": 900,
+    "max_messages_per_pass": 20,
+    "model": None,               # optional qwen -m override
+    "qwen_args": [],             # extra CLI args appended to every qwen call
+    "log_file": None,            # optional additional log destination
+}
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    if CONFIG_FILE.exists():
+        try:
+            user_cfg = json.loads(CONFIG_FILE.read_text())
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"config.json is not valid JSON: {exc}")
+        for key in user_cfg:
+            if key.startswith("_") or key in DEFAULTS:
+                cfg[key] = user_cfg[key]
+            else:
+                print(f"warning: ignoring unknown config key {key!r}", file=sys.stderr)
+    else:
+        print("warning: no config.json found; using defaults "
+              "(allowed_senders is empty — the agent will refuse to run)", file=sys.stderr)
+    return cfg
+
+
+CFG = load_config()
+ALLOWED_SENDERS = {str(s).lower() for s in CFG["allowed_senders"] if "@" in str(s)}
+FROM_ADDRESS = CFG.get("from_address")
+POLL_SECONDS = int(CFG["poll_seconds"])
+AGENT_CWD = os.path.expanduser(str(CFG["agent_cwd"]))
+PERMISSION_MODE = str(CFG["permission_mode"])
+QWEN_TIMEOUT = int(CFG["qwen_timeout"])
+MAX_MESSAGES_PER_PASS = int(CFG["max_messages_per_pass"])

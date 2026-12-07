@@ -26,5 +26,5 @@ echo
 echo "Setup complete. Next steps:"
 echo "  1. Edit config.json (allowed_senders is required)"
 echo "  2. Put credentials.json in this directory"
-echo "  3. .venv/bin/python auth.py      # browser sign-in as the DAEMON mailbox"
+echo "  3. .venv/bin/python core/auth.py # browser sign-in as the DAEMON mailbox"
 echo "  4. .venv/bin/python loop.py --once"

@@ -1,0 +1,66 @@
+"""MIME parsing: turn a parsed email message into generic pieces.
+
+Feature modules get bodies, attachments, and quote-stripping from here;
+nothing in this file knows about agents or the Gmail API.
+"""
+import logging
+import os
+import re
+
+from email.header import decode_header, make_header
+
+log = logging.getLogger("email-agent")
+
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+
+
+def extract_body(msg):
+    def decode_part(part):
+        payload = part.get_payload(decode=True)
+        charset = part.get_content_charset() or "utf-8"
+        return payload.decode(charset, "replace")
+
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() == "text/plain":
+                disp = part.get("content-disposition", "")
+                if "attachment" not in disp:
+                    return decode_part(part)
+        return ""
+    if msg.get_content_type() == "text/plain":
+        return decode_part(msg)
+    return ""
+
+
+def extract_attachments(msg):
+    """Return [(filename, bytes)] for MIME parts carrying a filename or attachment disposition."""
+    out = []
+    if not msg.is_multipart():
+        return out
+    for part in msg.walk():
+        filename = part.get_filename()
+        disp = (part.get("content-disposition") or "").lower()
+        if not filename and "attachment" not in disp:
+            continue
+        data = part.get_payload(decode=True)
+        if not data:
+            log.warning("attachment part %r had no inline data", filename)
+            continue
+        if filename:
+            name = os.path.basename(str(make_header(decode_header(str(filename)))))
+        else:
+            name = f"attachment-{len(out)}"
+        out.append((name, data))
+    return out
+
+
+QUOTED_BREAK = re.compile(r"^(On .+wrote:$|-{2,}\s*Original Message\s*-+$|>+ .*$)")
+
+
+def strip_quoted(text):
+    out = []
+    for line in text.splitlines():
+        if QUOTED_BREAK.match(line.strip()):
+            break
+        out.append(line)
+    return "\n".join(out).strip()
