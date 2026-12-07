@@ -5,4 +5,5 @@ sessions.json.tmp
 .venv/
 attachments/
 __pycache__/
-*.log.DS_Store
+*.log
+.DS_Store
