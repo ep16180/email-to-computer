@@ -231,6 +231,12 @@ Runtime artifacts (all gitignored): `credentials.json`, `token.json`, `config.js
 `sessions.json` (thread→session map), `send_pending.json` (undelivered replies awaiting
 retry), `agent.log`, `attachments/`.
 
+## Disclaimer
+
+This method allows your agent to autonomously control your computer, and enables all bash/read/write/mcp commands your agent may request, automatically.
+This may lead to undesirable results, including the loss of personal files.
+Please be careful using this product, and make sure to sandbox your agent!
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
