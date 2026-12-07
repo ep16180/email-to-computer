@@ -263,6 +263,10 @@ class FakeSvc3:
     def users(self): return self.u
 
 LABELS = {"QwenProcessed": "P", "QwenSendFailed": "F"}
+# hermetic: don't let a live config.json with confirm/tools modes leak into
+# these tests (they use fake senders/services and the real approvals dir)
+orig_apmode, orig_prog = qwen.APPROVAL_MODE, qwen.PROGRESS_UPDATES
+qwen.APPROVAL_MODE, qwen.PROGRESS_UPDATES = "off", "off"
 agent_calls = []
 orig_run_qwen = qwen.run_qwen
 qwen.run_qwen = lambda *a, **k: (agent_calls.append(1), "RETRIED ANSWER")[1]
@@ -318,6 +322,7 @@ with tempfile.TemporaryDirectory() as td:
     core_pending.PENDING_FILE = orig_pending2
     core_sessions.SESSIONS_FILE = orig_sess_file
 qwen.run_qwen = orig_run_qwen
+qwen.APPROVAL_MODE, qwen.PROGRESS_UPDATES = orig_apmode, orig_prog
 core_gmail.send_reply = orig_send
 
 # ---------- _tool_input_summary ----------
@@ -417,10 +422,10 @@ qwen.QWEN_BIN = orig_bin
 
 # ---------- config: new keys ----------
 print("[progress/approval config]")
-check("progress_updates default off", core_config.CFG["progress_updates"] == "off")
-check("approval_mode default off", core_config.CFG["approval_mode"] == "off")
-check("approval_tools default", core_config.APPROVAL_TOOLS == ["Bash", "Write", "Edit"],
-      str(core_config.APPROVAL_TOOLS))
+check("progress_updates default off", core_config.DEFAULTS["progress_updates"] == "off")
+check("approval_mode default off", core_config.DEFAULTS["approval_mode"] == "off")
+check("approval_tools default", core_config.DEFAULTS["approval_tools"] == ["Bash", "Write", "Edit"],
+      str(core_config.DEFAULTS["approval_tools"]))
 
 # ---------- approval_gate.py (subprocess) ----------
 print("[approval_gate]")
@@ -507,8 +512,6 @@ class FakeOp4:
 class FakeMessages4:
     def __init__(self):
         self.msg_ids, self.raws, self.sent, self.labeled = [], {}, [], []
-    def list(self, userId, threadId):
-        return FakeOp4({"messages": [{"id": i} for i in self.msg_ids]})
     def get(self, userId, id, format):
         return FakeOp4({"raw": self.raws[id]})
     def modify(self, userId, id, body):
@@ -517,9 +520,14 @@ class FakeMessages4:
     def send(self, userId, body):
         self.sent.append(body)
         return FakeOp4({"id": "s"})
+class FakeThreads4:
+    def __init__(self, msgs): self.msgs = msgs
+    def get(self, userId, id, format):
+        return FakeOp4({"messages": [{"id": i} for i in self.msgs.msg_ids]})
 class FakeUsers4:
     def __init__(self): self.msgs = FakeMessages4()
     def messages(self): return self.msgs
+    def threads(self): return FakeThreads4(self.msgs)
 class FakeSvc4:
     def __init__(self): self.u = FakeUsers4()
     def users(self): return self.u

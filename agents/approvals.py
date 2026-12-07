@@ -148,6 +148,8 @@ class ApprovalsManager:
         return pending[0].stem if pending else None
 
     def _list_thread_msg_ids(self):
-        res = self.svc.users().messages().list(
-            userId="me", threadId=self.thread_id).execute()
+        # messages.list has no threadId param; a thread's messages come
+        # from threads.get (format=minimal -> ids only)
+        res = self.svc.users().threads().get(
+            userId="me", id=self.thread_id, format="minimal").execute()
         return {m["id"] for m in res.get("messages", [])}
