@@ -3,6 +3,8 @@ token.json
 config.json
 sessions.json
 sessions.json.tmp
+send_pending.json
+send_pending.json.tmp
 .venv/
 attachments/
 __pycache__/

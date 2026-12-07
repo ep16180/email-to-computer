@@ -8,6 +8,7 @@
   "qwen_bin": "qwen",
   "qwen_timeout": 900,
   "max_messages_per_pass": 20,
+  "max_send_attempts": 3,
   "model": null,
   "qwen_args": [],
   "log_file": null

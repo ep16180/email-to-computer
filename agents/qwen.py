@@ -13,9 +13,10 @@ import uuid
 from email import message_from_bytes
 from email.utils import parseaddr
 
-from core import gmail, parse, sessions
+from core import gmail, parse, pending, sessions
 from core.config import (ALLOWED_SENDERS, AGENT_CWD, ATTACHMENT_DIR, CFG,
-                         PERMISSION_MODE, QWEN_TIMEOUT)
+                         FAILED_LABEL, MAX_SEND_ATTEMPTS, PERMISSION_MODE,
+                         PROCESSED_LABEL, QWEN_TIMEOUT)
 
 log = logging.getLogger("email-agent")
 
@@ -145,19 +146,59 @@ def build_prompt(sender_addr, subject, body, attachment_count):
     return prompt
 
 
-def handle_message(svc, ref, label_id, thread_sessions):
-    full = svc.users().messages().get(userId="me", id=ref["id"], format="raw").execute()
+def _send_cached_reply(svc, entry):
+    try:
+        gmail.send_reply(svc, entry["to"], entry["subject"], entry["reply"],
+                         entry["thread_id"], entry["in_reply_to"], entry["references"])
+        return True
+    except Exception:
+        log.exception("failed to send reply for message %s", entry["msg_id"])
+        return False
+
+
+def handle_message(svc, ref, labels, thread_sessions):
+    """labels: {label_name: label_id} from gmail.ensure_labels().
+
+    Send failures never lose the reply: it is persisted in the pending store
+    before the first attempt and retried on later passes (without re-running
+    the agent). After MAX_SEND_ATTEMPTS failures the message gets FAILED_LABEL
+    and is excluded from polling until an operator clears the label.
+    """
+    msg_id = ref["id"]
+    pending_store = pending.load_pending()
+
+    if msg_id in pending_store:
+        entry = pending_store[msg_id]
+        if _send_cached_reply(svc, entry):
+            log.info("replied to thread %s (retry)", entry["thread_id"])
+            pending.delete_pending(msg_id)
+            gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
+            return
+        entry["attempts"] += 1
+        pending.save_pending(pending_store)
+        if entry["attempts"] >= MAX_SEND_ATTEMPTS:
+            log.error("giving up on reply for message %s after %d attempts; "
+                      "labeling %s (remove the label to retry manually)",
+                      msg_id, entry["attempts"], FAILED_LABEL)
+            gmail.mark_message(svc, msg_id, labels[FAILED_LABEL])
+            pending.delete_pending(msg_id)
+        else:
+            log.warning("reply cached; will retry send (%d/%d attempts used)",
+                        entry["attempts"], MAX_SEND_ATTEMPTS)
+        return
+
+    full = svc.users().messages().get(userId="me", id=msg_id, format="raw").execute()
     msg = message_from_bytes(base64.urlsafe_b64decode(full["raw"]))
 
     sender_addr = parseaddr(msg.get("From", ""))[1].lower()
     if sender_addr not in ALLOWED_SENDERS:
         log.info("skipping message from non-allowlisted sender %r", sender_addr)
-        gmail.mark_processed(svc, ref["id"], label_id)
+        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
         return
 
     subject = (msg.get("Subject") or "(no subject)").strip()
     body = parse.strip_quoted(parse.extract_body(msg))
-    msg_id = msg.get("Message-ID", "")
+    msg_id_header = msg.get("Message-ID", "")
     references = msg.get("References", "")
     thread_id = full["threadId"]
     log.info("handling %r from %s (thread %s)", subject, sender_addr, thread_id)
@@ -193,13 +234,20 @@ def handle_message(svc, ref, label_id, thread_sessions):
     if not summary:
         summary = "[agent returned an empty response]"
 
-    try:
-        gmail.send_reply(svc, sender_addr, subject, summary, thread_id, msg_id, references)
+    for p in att_paths:
+        p.unlink(missing_ok=True)
+
+    entry = {"msg_id": msg_id, "to": sender_addr, "subject": subject,
+             "reply": summary, "thread_id": thread_id,
+             "in_reply_to": msg_id_header, "references": references,
+             "attempts": 1}
+    pending_store[msg_id] = entry
+    pending.save_pending(pending_store)
+
+    if _send_cached_reply(svc, entry):
         log.info("replied to thread %s", thread_id)
-    except Exception:
-        log.exception("failed to send reply")
-        raise
-    finally:
-        for p in att_paths:
-            p.unlink(missing_ok=True)
-        gmail.mark_processed(svc, ref["id"], label_id)
+        pending.delete_pending(msg_id)
+        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
+    else:
+        log.warning("reply cached; will retry send (%d/%d attempts used)",
+                    entry["attempts"], MAX_SEND_ATTEMPTS)

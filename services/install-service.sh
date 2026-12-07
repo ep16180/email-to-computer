@@ -13,6 +13,19 @@ QWEN_PATH="$(command -v qwen 2>/dev/null || true)"
 QWEN_DIR="$(dirname "${QWEN_PATH:-/nonexistent}")"
 BASE_PATH="$QWEN_DIR:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
+if [ "$ACTION" = "install" ]; then
+  # Two loop.py instances double-poll the mailbox and send duplicate replies.
+  # A tmux/screen run is a real process too, so pgrep catches every case.
+  RUNNING="$(pgrep -f "loop\.py" 2>/dev/null || true)"
+  if [ -n "$RUNNING" ]; then
+    echo "ERROR: a loop.py instance is already running (PID(s): $RUNNING)." >&2
+    echo "Stop it first or two daemons will double-poll the mailbox," >&2
+    echo "e.g.: tmux kill-session -t email-agent   (or kill the process)" >&2
+    echo "Re-run with FORCE=1 to install anyway." >&2
+    [ "${FORCE:-0}" = "1" ] || exit 1
+  fi
+fi
+
 case "$OS" in
 Darwin)
   LABEL="com.user.email-agent"
@@ -36,6 +49,7 @@ Darwin)
     <key>WorkingDirectory</key><string>$DIR</string>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>10</integer>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key><string>$BASE_PATH</string>
@@ -48,6 +62,7 @@ EOF
   launchctl load "$PLIST"
   echo "Installed launchd service: $PLIST"
   echo "Logs: $LOG"
+  echo "The daemon now starts at login and restarts on crash (KeepAlive, 10s throttle)."
   ;;
 Linux)
   UNIT="$HOME/.config/systemd/user/email-agent.service"
@@ -80,6 +95,8 @@ EOF
   systemctl --user enable --now email-agent.service
   echo "Installed systemd user service: $UNIT"
   echo "Logs: $LOG  (or: journalctl --user -u email-agent -f)"
+  echo "The daemon now starts at login and restarts on crash (Restart=always, 5s delay)."
+  echo "To survive logout on a headless server: sudo loginctl enable-linger \$USER"
   ;;
 *)
   echo "Unsupported OS: $OS. Run loop.py in tmux/screen instead (see README)."
