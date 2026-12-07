@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""One-time OAuth bootstrap for the email agent. Run: python auth.py"""
+import os
+from pathlib import Path
+
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+
+SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
+HERE = Path(__file__).resolve().parent
+TOKEN_PATH = HERE / "token.json"
+CREDS_PATH = HERE / "credentials.json"
+
+
+def get_credentials():
+    creds = None
+    if TOKEN_PATH.exists():
+        creds = Credentials.from_authorized_user_file(str(TOKEN_PATH), SCOPES)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not CREDS_PATH.exists():
+                raise SystemExit(
+                    f"Missing {CREDS_PATH}. In Google Cloud Console:\n"
+                    "1. Enable the Gmail API for your project\n"
+                    "2. OAuth consent screen: External, add scope gmail.modify, "
+                    "add the daemon mailbox as test user\n"
+                    "3. Credentials: Create OAuth client ID -> Desktop app -> download "
+                    "as credentials.json into this directory\n"
+                )
+            flow = InstalledAppFlow.from_client_secrets_file(str(CREDS_PATH), SCOPES)
+            creds = flow.run_local_server(port=0)
+        TOKEN_PATH.write_text(creds.to_json())
+        os.chmod(TOKEN_PATH, 0o600)
+    return creds
+
+
+if __name__ == "__main__":
+    get_credentials()
+    print(f"Authenticated. Token cached at {TOKEN_PATH}")
+    print("Sign in as the DAEMON mailbox when the browser opens.")
