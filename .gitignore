@@ -1,0 +1,8 @@
+credentials.json
+token.json
+sessions.json
+sessions.json.tmp
+.venv/
+attachments/
+__pycache__/
+*.log.DS_Store
