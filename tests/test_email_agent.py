@@ -322,7 +322,7 @@ core_gmail.send_reply = orig_send
 # ---------- _tool_input_summary ----------
 print("[_tool_input_summary]")
 check("dict command", "command" in qwen._tool_input_summary({"command": "ls -la"}))
-check("non-dict truncated", len(qwen._tool_input_summary("x" * 300)) <= 120)
+check("non-dict truncated", len(qwen._tool_input_summary("x" * 300, 120)) <= 120)
 
 # ---------- build_prompt ----------
 print("[build_prompt]")
