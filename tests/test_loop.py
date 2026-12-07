@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Offline test suite for email-agent/loop.py. No network, no mailbox."""
+import base64
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from email import message_from_bytes
+from email.message import EmailMessage
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.mime.application import MIMEApplication
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import loop
+
+PASS, FAIL = 0, 0
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  ok   {name}")
+    else:
+        FAIL += 1
+        print(f"  FAIL {name} {detail}")
+
+# ---------- config ----------
+print("[config]")
+check("defaults merged", loop.CFG["poll_seconds"] == 10 and "allowed_senders" in loop.CFG)
+check("allowlist lowercased", loop.ALLOWED_SENDERS == {"ethpen077@fusdk12.net"},
+      str(loop.ALLOWED_SENDERS))
+
+# ---------- parse_qwen_output ----------
+print("[parse_qwen_output]")
+check("dict response key", loop.parse_qwen_output('{"response":"hi"}') == "hi")
+check("dict result key", loop.parse_qwen_output('{"result":"yo"}') == "yo")
+check("dict text key", loop.parse_qwen_output('{"text":"sup"}') == "sup")
+check("plain passthrough", loop.parse_qwen_output("just text\n") == "just text")
+check("json array passthrough", loop.parse_qwen_output("[1,2]") == "[1,2]")
+check("empty", loop.parse_qwen_output("") == "")
+
+# ---------- strip_quoted ----------
+print("[strip_quoted]")
+check("on-wrote break", loop.strip_quoted("new line\nOn Tue, X wrote:\nold") == "new line")
+check("original-message break", loop.strip_quoted("top\n----- Original Message -----\nold") == "top")
+check("quoted line break", loop.strip_quoted("top\n> q") == "top")
+check("no quotes untouched", loop.strip_quoted("a\nb\nc") == "a\nb\nc")
+
+# ---------- extract_body ----------
+print("[extract_body]")
+m = EmailMessage(); m["Subject"] = "s"; m.set_content("hello body")
+m = message_from_bytes(m.as_bytes())  # same parse path the daemon uses
+# real pipeline is strip_quoted(extract_body(msg))
+check("plain text", loop.strip_quoted(loop.extract_body(m)) == "hello body", repr(loop.extract_body(m)))
+
+m2 = MIMEMultipart()
+m2.attach(MIMEText("html body", "html"))
+m2.attach(MIMEApplication(b"bin", Filename="x.bin"))
+m2.attach(MIMEText("plain part", "plain"))
+check("multipart picks text/plain", loop.extract_body(m2) == "plain part")
+
+m3 = MIMEMultipart()
+m3.attach(MIMEText("<b>only html</b>", "html"))
+check("html-only returns empty", loop.extract_body(m3) == "")
+
+m4 = MIMEMultipart()
+att = MIMEText("i am a file", "plain")
+att.add_header("Content-Disposition", "attachment", filename="note.txt")
+m4.attach(att)
+check("attachment text not used as body", loop.extract_body(m4) == "")
+
+# ---------- extract_attachments ----------
+print("[extract_attachments]")
+m5 = MIMEMultipart()
+m5.attach(MIMEText("body", "plain"))
+pdf = MIMEApplication(b"%PDF-14 fake")
+pdf.add_header("Content-Disposition", "attachment", filename="report.pdf")
+m5.attach(pdf)
+att2 = MIMEApplication(b"\x00\x01\x02")
+att2.add_header("Content-Disposition", "attachment", filename="raw.bin")
+m5.attach(att2)
+att3 = MIMEApplication(b"inline-file")
+att3.add_header("Content-Disposition", "inline", filename="shown.png")
+m5.attach(att3)
+att4 = MIMEText("not an attachment", "plain")
+m5.attach(att4)
+atts = loop.extract_attachments(m5)
+names = [n for n, _ in atts]
+check("attachments found", set(names) == {"report.pdf", "raw.bin", "shown.png"}, str(names))
+check("attachment bytes intact", dict(atts).get("report.pdf") == b"%PDF-14 fake")
+check("count matches", len(atts) == 3, str(atts))
+
+m6 = EmailMessage(); m6.set_content("solo")
+check("non-multipart no attachments", loop.extract_attachments(m6) == [])
+
+m7 = MIMEMultipart()
+enc = MIMEApplication(b"data")
+enc.add_header("Content-Disposition", "attachment", filename=("utf-8", "", "héllo wörld.txt"))
+m7.attach(enc)
+r = loop.extract_attachments(m7)
+check("encoded filename decoded", len(r) == 1 and "héllo" in r[0][0], str([n for n, _ in r]))
+
+m8 = MIMEMultipart()
+evil = MIMEApplication(b"x")
+evil.add_header("Content-Disposition", "attachment", filename="../../etc/pwned")
+m8.attach(evil)
+r8 = loop.extract_attachments(m8)
+check("path traversal basenamed", len(r8) == 1 and r8[0][0] == "pwned", str(r8))
+
+# ---------- send_reply (mock service) ----------
+print("[send_reply]")
+class FakeSend:
+    def execute(self): return {"id": "sent1"}
+class FakeMsgs:
+    def __init__(self): self.sent = []
+    def send(self, userId, body):
+        self.sent.append(body); return FakeSend()
+class FakeUsers:
+    def __init__(self): self.msgs = FakeMsgs()
+    def messages(self): return self.msgs
+class FakeSvc:
+    def __init__(self): self.u = FakeUsers()
+    def users(self): return self.u
+
+from email import message_from_bytes
+svc = FakeSvc()
+loop.send_reply(svc, "sender@example.com", "Hello", "reply body",
+                "thread1", "<mid-1@example.com>", "<ref-a> <ref-b>")
+sent = svc.u.msgs.sent[0]
+out = message_from_bytes(base64.urlsafe_b64decode(sent["raw"]))
+check("To header", out["To"] == "sender@example.com")
+check("From from config", out["From"] == "ethan.yj.p2@gmail.com")
+check("Subject Re: added", out["Subject"] == "Re: Hello", str(out["Subject"]))
+check("In-Reply-To", out["In-Reply-To"] == "<mid-1@example.com>")
+check("References merged", "<ref-a>" in out["References"] and "<mid-1@example.com>" in out["References"])
+check("threadId passed", sent["threadId"] == "thread1")
+check("body text", b"reply body" in base64.urlsafe_b64decode(sent["raw"]))
+
+svc2 = FakeSvc()
+loop.send_reply(svc2, "a@b.c", "Re: Already", "x", "t", None, None)
+out2 = message_from_bytes(base64.urlsafe_b64decode(svc2.u.msgs.sent[0]["raw"]))
+check("no double Re:", out2["Subject"] == "Re: Already")
+check("no In-Reply-To when absent", "In-Reply-To" not in out2)
+
+svc3 = FakeSvc()
+loop.send_reply(svc3, "a@b.c", "s", "b", "t", "<folded\n  id>", "<r1>\n <r2>")
+out3 = message_from_bytes(base64.urlsafe_b64decode(svc3.u.msgs.sent[0]["raw"]))
+check("folded In-Reply-To flattened", "\n" not in (out3["In-Reply-To"] or ""), repr(out3["In-Reply-To"]))
+
+# ---------- sessions ----------
+print("[sessions]")
+orig = loop.SESSIONS_FILE
+with tempfile.TemporaryDirectory() as td:
+    loop.SESSIONS_FILE = Path(td) / "sessions.json"
+    check("load missing -> {}", loop.load_sessions() == {})
+    loop.save_sessions({"t1": "uuid1"})
+    check("roundtrip", loop.load_sessions() == {"t1": "uuid1"})
+    check("no tmp leftover", not (Path(td) / "sessions.tmp").exists())
+loop.SESSIONS_FILE = orig
+
+# ---------- fetch_unprocessed query ----------
+print("[fetch_unprocessed]")
+class FakeList:
+    def execute(self): return {"messages": [{"id": "m1"}]}
+class FakeMessages2:
+    def list(self, userId, q, maxResults):
+        self.q = (q, maxResults); return FakeList()
+class FakeUsers2:
+    def __init__(self): self.msgs = FakeMessages2()
+    def messages(self): return self.msgs
+class FakeSvc2:
+    def __init__(self): self.u = FakeUsers2()
+    def users(self): return self.u
+svcA = FakeSvc2()
+refs = loop.fetch_unprocessed(svcA)
+q = svcA.u.msgs.q[0]
+check("query has domain clause", "from:fusdk12.net" in q and "in:anywhere" in q
+      and "-label:QwenProcessed" in q, q)
+check("maxResults capped", svcA.u.msgs.q[1] == loop.MAX_MESSAGES_PER_PASS)
+check("refs returned", refs == [{"id": "m1"}])
+
+# ---------- _tool_input_summary ----------
+print("[_tool_input_summary]")
+check("dict command", "command" in loop._tool_input_summary({"command": "ls -la"}))
+check("non-dict truncated", len(loop._tool_input_summary("x" * 300)) <= 120)
+
+# ---------- _run_stream / run_qwen with fake qwen ----------
+print("[qwen subprocess]")
+fake_dir = tempfile.mkdtemp()
+fake_qwen = Path(fake_dir) / "fake-qwen"
+fake_qwen.write_text("""#!/usr/bin/env python3
+import json, sys
+mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
+sys.stdin.read()
+if mode == "ok":
+    print(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "thinking aloud"}]}}))
+    print(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}}))
+    print(json.dumps({"type": "user", "message": {"content": [
+        {"type": "tool_result", "content": "file1\\nfile2"}]}}))
+    print(json.dumps({"type": "result", "subtype": "success", "result": "FINAL ANSWER 42"}))
+elif mode == "fail":
+    print("boom", file=sys.stderr)
+    sys.exit(3)
+elif mode == "hang":
+    import time; time.sleep(30)
+sys.exit(0)
+""")
+fake_qwen.chmod(0o755)
+
+orig_bin, orig_timeout = loop.QWEN_BIN, loop.QWEN_TIMEOUT
+
+loop.QWEN_TIMEOUT = 5
+text = loop._run_stream([str(fake_qwen), "ok"], "prompt")
+check("stream result extracted", text == "FINAL ANSWER 42", repr(text))
+
+r = loop._run_stream([str(fake_qwen), "fail"], "p")
+check("stream rc!=0 -> None", r is None)
+
+loop.QWEN_TIMEOUT = 1
+t0 = time.time()
+try:
+    loop._run_stream([str(fake_qwen), "hang"], "p")
+    check("watchdog kills hang", False, "no exception")
+except subprocess.TimeoutExpired:
+    check("watchdog kills hang", time.time() - t0 < 5)
+loop.QWEN_TIMEOUT = orig_timeout
+
+fake_qwen2 = Path(fake_dir) / "fake-qwen2"
+fake_qwen2.write_text(fake_qwen.read_text().replace(
+    'mode = sys.argv[1] if len(sys.argv) > 1 else "ok"', 'mode = "ok"'))
+fake_qwen2.chmod(0o755)
+loop.QWEN_BIN = str(fake_qwen2)
+out = loop.run_qwen("do it", "sess-1", resume=False)
+check("run_qwen stream path", out == "FINAL ANSWER 42", repr(out))
+
+fake_qwen3 = Path(fake_dir) / "fake-qwen3"
+fake_qwen3.write_text("""#!/usr/bin/env python3
+import json, sys
+args = sys.argv
+if "--output-format" in args and args[args.index("--output-format")+1] == "stream-json":
+    sys.exit(4)
+print(json.dumps({"response": "FROM JSON FALLBACK"}))
+""")
+fake_qwen3.chmod(0o755)
+loop.QWEN_BIN = str(fake_qwen3)
+out = loop.run_qwen("do it", "sess-2", resume=False)
+check("json fallback works", out == "FROM JSON FALLBACK", repr(out))
+
+fake_qwen4 = Path(fake_dir) / "fake-qwen4"
+fake_qwen4.write_text("""#!/usr/bin/env python3
+import json, sys
+args = sys.argv
+if "--resume" in args:
+    sys.exit(5)
+if "--output-format" in args and args[args.index("--output-format")+1] == "stream-json":
+    print(json.dumps({"type": "result", "result": "FRESH SESSION OK"}))
+    sys.exit(0)
+print(json.dumps({"response": "x"}))
+""")
+fake_qwen4.chmod(0o755)
+loop.QWEN_BIN = str(fake_qwen4)
+out = loop.run_qwen("do it", "sess-3", resume=True)
+check("resume fail -> fresh session", out == "FRESH SESSION OK", repr(out))
+
+loop.QWEN_BIN = orig_bin
+
+print(f"\n{PASS} passed, {FAIL} failed")
+sys.exit(1 if FAIL else 0)
