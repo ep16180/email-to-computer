@@ -1,0 +1,14 @@
+{
+  "_readme": "Copy to config.json and edit. Keys starting with _ are ignored. See README.md.",
+  "allowed_senders": ["you@example.com"],
+  "from_address": null,
+  "poll_seconds": 10,
+  "agent_cwd": "~/email-agent-workspace",
+  "permission_mode": "bypass_permissions",
+  "qwen_bin": "qwen",
+  "qwen_timeout": 900,
+  "max_messages_per_pass": 20,
+  "model": null,
+  "qwen_args": [],
+  "log_file": null
+}

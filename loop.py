@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Daemon: poll the daemon mailbox, run qwen on inbound emails, reply in-thread.
 
+Reads settings from config.json (see config.example.json).
+
 Usage: python loop.py          (loop forever)
        python loop.py --once   (single poll pass, for testing)
 """
@@ -27,16 +29,51 @@ from auth import get_credentials
 
 HERE = Path(__file__).resolve().parent
 SESSIONS_FILE = HERE / "sessions.json"
+CONFIG_FILE = HERE / "config.json"
 PROCESSED_LABEL = "QwenProcessed"
 
-ME = "ethan.yj.p2@gmail.com"
-ALLOWED_SENDERS = {"ethpen077@fusdk12.net"}
-POLL_SECONDS = 10
-QWEN_BIN = shutil.which("qwen") or "qwen"
-AGENT_CWD = os.path.expanduser("~/email-agent-workspace")
-PERMISSION_MODE = "bypass_permissions"
-QWEN_TIMEOUT = 900
-MAX_MESSAGES_PER_PASS = 20
+DEFAULTS = {
+    "allowed_senders": [],       # required: addresses allowed to command the agent
+    "from_address": None,        # optional; Gmail fills the authenticated sender if unset
+    "poll_seconds": 10,
+    "agent_cwd": "~/email-agent-workspace",
+    "permission_mode": "bypass_permissions",
+    "qwen_bin": "qwen",
+    "qwen_timeout": 900,
+    "max_messages_per_pass": 20,
+    "model": None,               # optional qwen -m override
+    "qwen_args": [],             # extra CLI args appended to every qwen call
+    "log_file": None,            # optional additional log destination
+}
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    if CONFIG_FILE.exists():
+        try:
+            user_cfg = json.loads(CONFIG_FILE.read_text())
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"config.json is not valid JSON: {exc}")
+        for key in user_cfg:
+            if key.startswith("_") or key in DEFAULTS:
+                cfg[key] = user_cfg[key]
+            else:
+                print(f"warning: ignoring unknown config key {key!r}", file=sys.stderr)
+    else:
+        print("warning: no config.json found; using defaults "
+              "(allowed_senders is empty — the agent will refuse to run)", file=sys.stderr)
+    return cfg
+
+
+CFG = load_config()
+ALLOWED_SENDERS = {str(s).lower() for s in CFG["allowed_senders"] if "@" in str(s)}
+FROM_ADDRESS = CFG.get("from_address")
+POLL_SECONDS = int(CFG["poll_seconds"])
+QWEN_BIN = shutil.which(str(CFG["qwen_bin"])) or str(CFG["qwen_bin"])
+AGENT_CWD = os.path.expanduser(str(CFG["agent_cwd"]))
+PERMISSION_MODE = str(CFG["permission_mode"])
+QWEN_TIMEOUT = int(CFG["qwen_timeout"])
+MAX_MESSAGES_PER_PASS = int(CFG["max_messages_per_pass"])
 
 log = logging.getLogger("email-agent")
 
@@ -109,7 +146,8 @@ def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references):
     references = " ".join((references or "").split())
     reply = EmailMessage()
     reply["To"] = to_addr
-    reply["From"] = ME
+    if FROM_ADDRESS:
+        reply["From"] = FROM_ADDRESS
     reply["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
     reply["Date"] = formatdate(localtime=True)
     reply["Message-ID"] = make_msgid()
@@ -265,6 +303,9 @@ def _run_stream(args, prompt):
 
 def run_qwen(prompt, session_id, resume, attachments=()):
     base = [QWEN_BIN, "-p", "--permission-mode", PERMISSION_MODE, "--cwd", AGENT_CWD]
+    if CFG.get("model"):
+        base += ["-m", str(CFG["model"])]
+    base += [str(a) for a in CFG.get("qwen_args") or []]
     for path in attachments:
         base += ["--attachment", str(path)]
     sid_args = ["--resume", session_id] if resume else ["--session-id", session_id]
@@ -374,16 +415,28 @@ def poll_once(svc, label_id, sessions):
 
 
 def main():
+    handlers = [logging.StreamHandler(sys.stderr)]
+    if CFG.get("log_file"):
+        log_path = os.path.expanduser(str(CFG["log_file"]))
+        os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+        handlers.append(logging.FileHandler(log_path))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
-        stream=sys.stderr,
+        handlers=handlers,
     )
     once = "--once" in sys.argv
+    if not ALLOWED_SENDERS:
+        raise SystemExit(
+            "config.json: 'allowed_senders' is empty — refusing to run. "
+            "Copy config.example.json to config.json and list the addresses "
+            "allowed to command the agent (this is the security gate)."
+        )
     sessions = load_sessions()
     svc = make_service()
     label_id = ensure_label(svc)
-    log.info("email agent started: mailbox=%s allowlist=%s cwd=%s", ME, sorted(ALLOWED_SENDERS), AGENT_CWD)
+    log.info("email agent started: from=%s allowlist=%s cwd=%s poll=%ss",
+             FROM_ADDRESS or "(authenticated user)", sorted(ALLOWED_SENDERS), AGENT_CWD, POLL_SECONDS)
     while True:
         try:
             poll_once(svc, label_id, sessions)
