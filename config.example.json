@@ -11,5 +11,9 @@
   "max_send_attempts": 3,
   "model": null,
   "qwen_args": [],
-  "log_file": null
+  "log_file": null,
+  "progress_updates": "off",
+  "approval_mode": "off",
+  "approval_tools": ["Bash", "Write", "Edit"],
+  "approval_timeout": 600
 }

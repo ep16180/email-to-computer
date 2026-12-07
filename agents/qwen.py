@@ -5,22 +5,31 @@ Talks to the qwen CLI as a subprocess and uses core.* for all email I/O.
 import base64
 import json
 import logging
+import os
+import re
 import shutil
 import subprocess
+import sys
 import threading
 import uuid
+from pathlib import Path
 
 from email import message_from_bytes
 from email.utils import parseaddr
 
+from agents.approvals import ApprovalsManager
 from core import gmail, parse, pending, sessions
-from core.config import (ALLOWED_SENDERS, AGENT_CWD, ATTACHMENT_DIR, CFG,
-                         FAILED_LABEL, MAX_SEND_ATTEMPTS, PERMISSION_MODE,
-                         PROCESSED_LABEL, QWEN_TIMEOUT)
+from core.config import (ALLOWED_SENDERS, AGENT_CWD, APPROVAL_MODE,
+                         APPROVAL_TIMEOUT, APPROVAL_TOOLS, APPROVALS_DIR,
+                         ATTACHMENT_DIR, CFG, FAILED_LABEL,
+                         MAX_SEND_ATTEMPTS, PERMISSION_MODE, PROCESSED_LABEL,
+                         PROGRESS_UPDATES, QWEN_TIMEOUT)
 
 log = logging.getLogger("email-agent")
 
 QWEN_BIN = shutil.which(str(CFG["qwen_bin"])) or str(CFG["qwen_bin"])
+GATE_PATH = Path(__file__).resolve().parent / "approval_gate.py"
+_tool_input_summary = parse.summarize_tool_input
 
 
 # ---------- qwen subprocess ----------
@@ -37,24 +46,20 @@ def parse_qwen_output(stdout):
         return stdout.strip()
 
 
-def _tool_input_summary(inp):
-    if not isinstance(inp, dict):
-        return str(inp)[:120]
-    for key in ("command", "file_path", "pattern", "url", "query", "prompt", "path"):
-        if key in inp:
-            return f"{key}={str(inp[key])[:150]!r}"
-    return str(inp)[:150]
+def _run_stream(args, prompt, on_event=None):
+    """Run a stream-json command, logging actions live (helper entrypoint)."""
+    proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    return _consume_stream(proc, prompt, on_event)
 
 
-def _run_stream(args, prompt):
-    """Run qwen with stream-json, logging actions live.
+def _consume_stream(proc, prompt, on_event=None):
+    """Consume a running stream-json process.
 
     Returns the final result text, or None if the process failed before
     producing a result event (caller falls back to json mode).
     Raises subprocess.TimeoutExpired on watchdog kill.
     """
-    proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
     timed_out = threading.Event()
 
     def watchdog():
@@ -81,9 +86,12 @@ def _run_stream(args, prompt):
                 btype = block.get("type")
                 if btype == "text" and (block.get("text") or "").strip():
                     log.info("agent> %s", block["text"].strip()[:300])
+                    _emit(on_event, "text", block["text"].strip())
                 elif btype == "tool_use":
                     log.info("tool> %s %s", block.get("name"),
                              _tool_input_summary(block.get("input")))
+                    _emit(on_event, "tool",
+                          {"name": block.get("name"), "input": block.get("input")})
         elif etype == "user":
             for block in (ev.get("message") or {}).get("content", []):
                 if block.get("type") == "tool_result":
@@ -95,7 +103,7 @@ def _run_stream(args, prompt):
 
     rc = proc.wait()
     if timed_out.is_set():
-        raise subprocess.TimeoutExpired(args, QWEN_TIMEOUT)
+        raise subprocess.TimeoutExpired(proc.args, QWEN_TIMEOUT)
     if rc != 0:
         stderr_tail = (proc.stderr.read() or "")[-2000:]
         log.warning("qwen stream exited rc=%s: %s", rc, stderr_tail)
@@ -103,7 +111,46 @@ def _run_stream(args, prompt):
     return result_text
 
 
-def run_qwen(prompt, session_id, resume, attachments=()):
+def _emit(on_event, kind, payload):
+    if on_event is None:
+        return
+    try:
+        on_event(kind, payload)
+    except Exception:
+        log.exception("progress callback failed")
+
+
+def write_approval_settings():
+    """Materialize the PreToolUse hook config; returns the --settings path.
+
+    The hook runs approval_gate.py in exec form; its own wait budget is
+    APPROVAL_TIMEOUT, and the hook-handler timeout gets +60s headroom so the
+    CLI never kills the gate before it can report a denial.
+    """
+    matcher = "|".join(re.escape(t) for t in APPROVAL_TOOLS)
+    settings = {"hooks": {"PreToolUse": [{
+        "matcher": matcher,
+        "hooks": [{
+            "type": "command",
+            "command": sys.executable,
+            "args": [str(GATE_PATH)],
+            "timeout": APPROVAL_TIMEOUT + 60,
+            "name": "email-approval-gate",
+        }],
+    }]}}
+    APPROVALS_DIR.mkdir(parents=True, exist_ok=True)
+    path = APPROVALS_DIR / "hook_settings.json"
+    path.write_text(json.dumps(settings))
+    return path
+
+
+def _approval_env():
+    return {**os.environ,
+            "EMAIL_AGENT_APPROVALS_DIR": str(APPROVALS_DIR),
+            "EMAIL_AGENT_APPROVAL_TIMEOUT": str(APPROVAL_TIMEOUT)}
+
+
+def run_qwen(prompt, session_id, resume, attachments=(), on_event=None):
     base = [QWEN_BIN, "-p", "--permission-mode", PERMISSION_MODE, "--cwd", AGENT_CWD]
     if CFG.get("model"):
         base += ["-m", str(CFG["model"])]
@@ -111,9 +158,17 @@ def run_qwen(prompt, session_id, resume, attachments=()):
     for path in attachments:
         base += ["--attachment", str(path)]
     sid_args = ["--resume", session_id] if resume else ["--session-id", session_id]
+    env = None
+    if APPROVAL_MODE == "confirm":
+        base += ["--settings", str(write_approval_settings())]
+        env = _approval_env()
 
     try:
-        text = _run_stream(base + ["--output-format", "stream-json"] + sid_args, prompt)
+        proc = subprocess.Popen(
+            base + ["--output-format", "stream-json"] + sid_args,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=env)
+        text = _consume_stream(proc, prompt, on_event)
         if text is not None:
             return text
         log.warning("stream-json produced no result; falling back to json format")
@@ -122,7 +177,7 @@ def run_qwen(prompt, session_id, resume, attachments=()):
 
     args = base + ["--output-format", "json"] + sid_args
     proc = subprocess.run(args, input=prompt, capture_output=True, text=True,
-                          timeout=QWEN_TIMEOUT)
+                          timeout=QWEN_TIMEOUT, env=env)
     if proc.returncode != 0 and resume:
         log.warning("qwen --resume failed (rc=%s), starting fresh session", proc.returncode)
         return run_qwen(prompt, session_id, resume=False, attachments=attachments)
@@ -223,13 +278,38 @@ def handle_message(svc, ref, labels, thread_sessions):
         log.info("attachment saved: %s (%d bytes)", name, len(data))
 
     prompt = build_prompt(sender_addr, subject, body, len(att_paths))
+
+    on_event = None
+    if PROGRESS_UPDATES in ("tools", "all"):
+        def on_event(kind, payload):
+            if kind == "tool":
+                text = (f"[progress] {payload['name']}: "
+                        f"{_tool_input_summary(payload['input'], 400)}")
+            else:
+                if PROGRESS_UPDATES != "all":
+                    return
+                text = "[update] " + str(payload)[:500]
+            gmail.send_reply(svc, sender_addr, subject, text, thread_id,
+                             msg_id_header, references)
+
+    manager = None
+    if APPROVAL_MODE == "confirm":
+        manager = ApprovalsManager(
+            svc, labels, sender_addr, subject, thread_id,
+            msg_id_header, references, APPROVALS_DIR, APPROVAL_TIMEOUT)
+        manager.start()
     try:
-        summary = run_qwen(prompt, session_id, resume, attachments=att_paths)
+        summary = run_qwen(prompt, session_id, resume, attachments=att_paths,
+                           on_event=on_event)
     except subprocess.TimeoutExpired:
         summary = f"[agent error] qwen timed out after {QWEN_TIMEOUT}s"
     except Exception as exc:
         log.exception("qwen run failed")
         summary = f"[agent error] {exc}"
+    finally:
+        if manager:
+            manager.stop()
+            manager.cleanup()
 
     if not summary:
         summary = "[agent returned an empty response]"

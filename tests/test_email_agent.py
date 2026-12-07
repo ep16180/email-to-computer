@@ -5,6 +5,7 @@ Run from anywhere: .venv/bin/python tests/test_email_agent.py
 """
 import base64
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -322,7 +323,7 @@ core_gmail.send_reply = orig_send
 # ---------- _tool_input_summary ----------
 print("[_tool_input_summary]")
 check("dict command", "command" in qwen._tool_input_summary({"command": "ls -la"}))
-check("non-dict truncated", len(qwen._tool_input_summary("x" * 300)) <= 120)
+check("non-dict truncated", len(qwen._tool_input_summary("x" * 300, 120)) <= 120)
 
 # ---------- build_prompt ----------
 print("[build_prompt]")
@@ -413,6 +414,164 @@ out = qwen.run_qwen("do it", "sess-3", resume=True)
 check("resume fail -> fresh session", out == "FRESH SESSION OK", repr(out))
 
 qwen.QWEN_BIN = orig_bin
+
+# ---------- config: new keys ----------
+print("[progress/approval config]")
+check("progress_updates default off", core_config.CFG["progress_updates"] == "off")
+check("approval_mode default off", core_config.CFG["approval_mode"] == "off")
+check("approval_tools default", core_config.APPROVAL_TOOLS == ["Bash", "Write", "Edit"],
+      str(core_config.APPROVAL_TOOLS))
+
+# ---------- approval_gate.py (subprocess) ----------
+print("[approval_gate]")
+GATE = Path(__file__).resolve().parents[1] / "agents" / "approval_gate.py"
+GATE_EVENT = json.dumps({"session_id": "s1", "tool_name": "Bash",
+                         "tool_input": {"command": "echo hi"}})
+def run_gate(dirpath, env_timeout="60", event=GATE_EVENT, decision=None):
+    """Run the gate; optionally write a decision once its request file appears."""
+    env = {**os.environ, "EMAIL_AGENT_APPROVALS_DIR": str(dirpath),
+           "EMAIL_AGENT_APPROVAL_TIMEOUT": env_timeout}
+    proc = subprocess.Popen([sys.executable, str(GATE)], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=env)
+    proc.stdin.write(event)
+    proc.stdin.close()
+    if decision is not None:
+        tdp = Path(dirpath)
+        deadline = time.time() + 5
+        rid = None
+        while time.time() < deadline:
+            reqs = list(tdp.glob("*.json"))
+            if reqs:
+                rid = reqs[0].stem
+                break
+            time.sleep(0.05)
+        assert rid, "gate never wrote a request file"
+        (tdp / f"{rid}.decision").write_text(decision)
+    out, err = proc.communicate(timeout=30)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+with tempfile.TemporaryDirectory() as td:
+    r = run_gate(td, decision="allow")
+    check("gate allow -> exit 0", r.returncode == 0, r.stderr)
+    check("gate cleaned up files", list(Path(td).iterdir()) == [], str(list(Path(td).iterdir())))
+with tempfile.TemporaryDirectory() as td:
+    r = run_gate(td, decision="deny: user said no")
+    check("gate deny -> exit 2", r.returncode == 2)
+    check("gate deny reason on stderr", "user said no" in r.stderr, r.stderr)
+with tempfile.TemporaryDirectory() as td:
+    r = run_gate(td, env_timeout="0")
+    check("gate timeout -> exit 2", r.returncode == 2, r.stderr)
+    check("gate timeout reason", "safety" in r.stderr, r.stderr)
+    check("gate timeout cleaned up", list(Path(td).iterdir()) == [])
+r = subprocess.run([sys.executable, str(GATE)], input=GATE_EVENT,
+                   capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"},
+                   timeout=30)
+check("gate missing env -> exit 2", r.returncode == 2)
+with tempfile.TemporaryDirectory() as td:
+    r = run_gate(td, event="not json")
+    check("gate bad stdin -> exit 2", r.returncode == 2)
+
+# ---------- write_approval_settings ----------
+print("[approval settings injection]")
+with tempfile.TemporaryDirectory() as td:
+    orig_dir = qwen.APPROVALS_DIR
+    qwen.APPROVALS_DIR = Path(td)
+    path = qwen.write_approval_settings()
+    qwen.APPROVALS_DIR = orig_dir
+    settings = json.loads(path.read_text())
+    hook = settings["hooks"]["PreToolUse"][0]
+    check("matcher covers gated tools",
+          set(hook["matcher"].split("|")) == {"Bash", "Write", "Edit"}, hook["matcher"])
+    check("hook runs the gate script", hook["hooks"][0]["args"][0].endswith("approval_gate.py"))
+    check("hook timeout has headroom",
+          hook["hooks"][0]["timeout"] == qwen.APPROVAL_TIMEOUT + 60)
+
+# ---------- progress on_event ----------
+print("[progress on_event]")
+events = []
+qwen._run_stream([str(fake_qwen), "ok"], "p",
+                 on_event=lambda kind, payload: events.append((kind, payload)))
+kinds = [k for k, _ in events]
+check("tool event emitted", "tool" in kinds, str(kinds))
+check("text event emitted", "text" in kinds, str(kinds))
+tool_ev = next(p for k, p in events if k == "tool")
+check("tool payload has name+input", tool_ev["name"] == "Bash" and "command" in tool_ev["input"])
+
+# ---------- ApprovalsManager ----------
+print("[approvals manager]")
+from agents.approvals import ApprovalsManager
+
+class FakeOp4:
+    def __init__(self, result): self._r = result
+    def execute(self): return self._r
+class FakeMessages4:
+    def __init__(self):
+        self.msg_ids, self.raws, self.sent, self.labeled = [], {}, [], []
+    def list(self, userId, threadId):
+        return FakeOp4({"messages": [{"id": i} for i in self.msg_ids]})
+    def get(self, userId, id, format):
+        return FakeOp4({"raw": self.raws[id]})
+    def modify(self, userId, id, body):
+        self.labeled.append((id, body["addLabelIds"][0]))
+        return FakeOp4({})
+    def send(self, userId, body):
+        self.sent.append(body)
+        return FakeOp4({"id": "s"})
+class FakeUsers4:
+    def __init__(self): self.msgs = FakeMessages4()
+    def messages(self): return self.msgs
+class FakeSvc4:
+    def __init__(self): self.u = FakeUsers4()
+    def users(self): return self.u
+
+def reply_raw(body, sender="ethpen077@fusdk12.net"):
+    m = EmailMessage(); m["From"] = sender; m.set_content(body)
+    return base64.urlsafe_b64encode(m.as_bytes()).decode()
+
+with tempfile.TemporaryDirectory() as td:
+    tdp = Path(td)
+    svc4 = FakeSvc4()
+    mgr = ApprovalsManager(svc4, LABELS, "ethpen077@fusdk12.net", "Subj", "t1",
+                           "<mid>", "<ref>", tdp, 600, poll_interval=0.05)
+    # request file appears -> approval email goes out
+    (tdp / "req1.json").write_text(json.dumps(
+        {"request_id": "req1", "tool_name": "Bash",
+         "tool_input": {"command": "rm -rf /tmp/x"}}))
+    mgr.start()
+    deadline = time.time() + 3
+    while not svc4.u.msgs.sent and time.time() < deadline:
+        time.sleep(0.05)
+    check("approval email sent", len(svc4.u.msgs.sent) == 1)
+    sent_raw = base64.urlsafe_b64decode(svc4.u.msgs.sent[0]["raw"]).decode()
+    check("email has tool + summary", "[approval 1]" in sent_raw
+          and "rm -rf" in sent_raw)
+    # YES reply -> decision written, message labeled processed
+    svc4.u.msgs.raws["r1"] = reply_raw("yes, go ahead")
+    svc4.u.msgs.msg_ids.append("r1")
+    deadline = time.time() + 3
+    while not (tdp / "req1.decision").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    check("decision file written", (tdp / "req1.decision").read_text() == "allow")
+    check("reply marked processed", ("r1", "P") in svc4.u.msgs.labeled,
+          str(svc4.u.msgs.labeled))
+    # non-decision reply -> untouched, left for the main loop
+    svc4.u.msgs.raws["r2"] = reply_raw("what is the weather")
+    svc4.u.msgs.msg_ids.append("r2")
+    time.sleep(0.3)
+    check("non-decision not labeled", all(i != "r2" for i, _ in svc4.u.msgs.labeled))
+    # deny word
+    (tdp / "req2.json").write_text(json.dumps(
+        {"request_id": "req2", "tool_name": "Write", "tool_input": {"file_path": "x"}}))
+    svc4.u.msgs.raws["r3"] = reply_raw("no")
+    svc4.u.msgs.msg_ids.append("r3")
+    deadline = time.time() + 3
+    while not (tdp / "req2.decision").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    check("deny decision written", (tdp / "req2.decision").read_text().startswith("deny"))
+    mgr.stop()
+    mgr.cleanup()
+    check("cleanup removes leftovers", list(tdp.glob("*.json")) + list(tdp.glob("*.decision")) == [],
+          str(list(tdp.iterdir())))
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

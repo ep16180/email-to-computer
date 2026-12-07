@@ -54,6 +54,16 @@ def extract_attachments(msg):
     return out
 
 
+def summarize_tool_input(inp, limit=150):
+    """One-line human summary of a tool call's input dict (for logs/emails)."""
+    if not isinstance(inp, dict):
+        return str(inp)[:limit]
+    for key in ("command", "file_path", "pattern", "url", "query", "prompt", "path"):
+        if key in inp:
+            return f"{key}={str(inp[key])[:limit]!r}"
+    return str(inp)[:limit]
+
+
 QUOTED_BREAK = re.compile(r"^(On .+wrote:$|-{2,}\s*Original Message\s*-+$|>+ .*$)")
 
 

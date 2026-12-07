@@ -14,6 +14,7 @@ CONFIG_FILE = ROOT / "config.json"
 SESSIONS_FILE = ROOT / "sessions.json"
 PENDING_FILE = ROOT / "send_pending.json"
 ATTACHMENT_DIR = ROOT / "attachments"
+APPROVALS_DIR = ROOT / "approvals"
 PROCESSED_LABEL = "QwenProcessed"
 FAILED_LABEL = "QwenSendFailed"
 
@@ -30,6 +31,10 @@ DEFAULTS = {
     "model": None,               # optional qwen -m override
     "qwen_args": [],             # extra CLI args appended to every qwen call
     "log_file": None,            # optional additional log destination
+    "progress_updates": "off",   # off | tools | all — email live updates during a run
+    "approval_mode": "off",      # off | confirm — gate approval_tools on an email reply
+    "approval_tools": ["Bash", "Write", "Edit"],
+    "approval_timeout": 600,     # seconds a tool call waits for an approval reply
 }
 
 
@@ -60,3 +65,7 @@ PERMISSION_MODE = str(CFG["permission_mode"])
 QWEN_TIMEOUT = int(CFG["qwen_timeout"])
 MAX_MESSAGES_PER_PASS = int(CFG["max_messages_per_pass"])
 MAX_SEND_ATTEMPTS = int(CFG["max_send_attempts"])
+PROGRESS_UPDATES = str(CFG["progress_updates"]).lower()
+APPROVAL_MODE = str(CFG["approval_mode"]).lower()
+APPROVAL_TOOLS = [str(t) for t in CFG["approval_tools"]]
+APPROVAL_TIMEOUT = int(CFG["approval_timeout"])
