@@ -1,5 +1,6 @@
 credentials.json
 token.json
+config.json
 sessions.json
 sessions.json.tmp
 .venv/
