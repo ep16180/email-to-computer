@@ -92,7 +92,7 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 ### 4. Authenticate
 
 ```sh
-.venv/bin/python auth.py
+.venv/bin/python core/auth.py
 ```
 
 A browser opens — sign in as the **daemon mailbox** (not your everyday sender address) and
@@ -140,7 +140,7 @@ logs at `agent.log`. On Linux, user services survive logout if lingering is enab
   polling (300 units/min) uses ~5% of the cap. There is no daily cap on REST usage for
   Standard Tier.
 - Gmail **Testing-mode tokens** renew automatically while the daemon runs. If it has been
-  stopped >7 days, just re-run `auth.py`.
+  stopped >7 days, just re-run `core/auth.py`.
 
 ## Security
 
@@ -163,7 +163,7 @@ logs at `agent.log`. On Linux, user services survive logout if lingering is enab
 | Email never picked up | Check the daemon's **spam folder** behavior is handled (`in:anywhere` is used); verify the sender is in `allowed_senders`; check `agent.log`. The `QwenProcessed` label marks handled mail — remove it from a message to reprocess it. |
 | Agent answer unrelated to my email | The message was processed in an old thread's session (Gmail groups by subject too). Use a **fresh subject** for a fresh conversation, or delete that thread's entry in `sessions.json`. |
 | Reply contains process narration | Prompt hygiene handles most cases; if a model still rambles, try a different `model` or add instructions in `qwen_args`. |
-| Daemon dead >7 days → auth errors | Re-run `auth.py`. |
+| Daemon dead >7 days → auth errors | Re-run `core/auth.py`. |
 | `403 userRateLimitExceeded` | Rare at these rates; the daemon logs and retries on the next pass. |
 
 ## Other platforms
@@ -172,15 +172,24 @@ logs at `agent.log`. On Linux, user services survive logout if lingering is enab
   macOS/Linux only. Run `loop.py` in a terminal or Task Scheduler; `qwen` subprocess
   invocation on Windows is untested (may require `shell=True` tweaks).
 - **Headless servers**: everything works over SSH; run the daemon in tmux or via the systemd
-  path. `auth.py` needs a browser once — use its printed URL on any machine, or run it on
+  path. `core/auth.py` needs a browser once — use its printed URL on any machine, or run it on
   your desktop and copy `token.json` + `credentials.json` to the server.
 
 ## Project layout
 
 ```
 email-agent/
-├── loop.py            # the daemon (poll → qwen → reply)
-├── auth.py            # one-time OAuth bootstrap → token.json
+├── loop.py            # thin orchestrator (poll → dispatch → reply)
+├── core/              # generic email machinery — no agent knowledge
+│   ├── config.py      #   config.json loading, runtime paths, constants
+│   ├── auth.py        #   one-time OAuth bootstrap → token.json
+│   ├── gmail.py       #   Gmail API: labels, fetch, in-thread send, marking
+│   ├── parse.py       #   MIME parsing: body, attachments, quote stripping
+│   └── sessions.py    #   thread→session persistence (atomic writes)
+├── agents/            # agent-facing layer — one module per capability
+│   └── qwen.py        #   prompt building, headless qwen runs, message handling
+├── tests/
+│   └── test_loop.py   # offline test suite (no network, no mailbox)
 ├── setup.sh           # venv + deps + config scaffold
 ├── services/
 │   └── install-service.sh   # launchd / systemd install & uninstall
@@ -188,6 +197,10 @@ email-agent/
 ├── requirements.txt
 └── LICENSE (MIT)
 ```
+
+New features (file access, notes, media, …) are new modules in `agents/`:
+they import `core` for parsing/sessions/sending and get routing from
+`loop.py`. They never touch Gmail internals or another agent's code.
 
 Runtime artifacts (all gitignored): `credentials.json`, `token.json`, `config.json`,
 `sessions.json` (thread→session map), `agent.log`, `attachments/`.

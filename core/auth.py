@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-time OAuth bootstrap for the email agent. Run: python auth.py"""
+"""One-time OAuth bootstrap for the email agent. Run: python core/auth.py"""
 import os
 from pathlib import Path
 
@@ -8,9 +8,9 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
-HERE = Path(__file__).resolve().parent
-TOKEN_PATH = HERE / "token.json"
-CREDS_PATH = HERE / "credentials.json"
+ROOT = Path(__file__).resolve().parents[1]  # token/credentials live at repo root
+TOKEN_PATH = ROOT / "token.json"
+CREDS_PATH = ROOT / "credentials.json"
 
 
 def get_credentials():
