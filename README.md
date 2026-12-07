@@ -23,6 +23,11 @@ you@anywhere ◀──reply───────┘  in-thread, from the daemon 
   else is ignored.
 - **Live action logging** — qwen runs with `--output-format stream-json`; every tool call and
   text output streams to the log in real time (reasoning/thoughts are not logged).
+- **Live progress updates** — optionally email the action stream into the thread as it
+  happens (`progress_updates`: `off` | `tools` | `all`).
+- **Email approval gates** — with `approval_mode: "confirm"`, dangerous tools (Bash/Write/Edit
+  by default) pause and email you an approval request; reply YES/NO in the thread to allow or
+  block. No reply before `approval_timeout` → the call is blocked (fail-closed).
 - **Proper threading** — replies carry `In-Reply-To`/`References`/`threadId`, so chains stay
   coherent in any mail client.
 - **Retry-safe replies** — if sending a reply fails, the answer is cached and re-sent on later
@@ -92,6 +97,10 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `model` | `null` | Optional qwen model override (`-m`). |
 | `qwen_args` | `[]` | Extra CLI args appended to every qwen invocation. |
 | `log_file` | `null` | Optional additional log file (stderr is always logged). |
+| `progress_updates` | `"off"` | `"off"` \| `"tools"` \| `"all"` — email live run updates into the thread. |
+| `approval_mode` | `"off"` | `"off"` \| `"confirm"` — gate `approval_tools` on an email reply. |
+| `approval_tools` | `["Bash", "Write", "Edit"]` | Tool names gated when `approval_mode` is `"confirm"`. |
+| `approval_timeout` | `600` | Seconds a gated tool call waits for a YES/NO reply before being blocked. Must be lower than `qwen_timeout`. |
 
 ### 4. Authenticate
 
@@ -166,6 +175,7 @@ On Linux headless servers, user services survive logout if lingering is enabled:
 
   | Option | Isolation | Cost |
   |---|---|---|
+  | `approval_mode: "confirm"` (with any permission mode) | human-in-the-loop for gated tools | each gated tool call waits for an email YES/NO; blocked on timeout |
   | `bypass_permissions` (default) | none beyond the user account | none; fully capable agent |
   | `permission_mode: "accept_edits"` | auto-approves file edits, still asks for shell/etc. | in `-p` mode nothing can answer prompts, so tool-using tasks will stall/fail |
   | Daemon on a dedicated machine / VM / remote host | full OS boundary | the agent runs *there*, not on your main machine; point `qwen_bin`/`agent_cwd` at it |
@@ -212,7 +222,9 @@ email-agent/
 │   ├── sessions.py    #   thread→session persistence (atomic writes)
 │   └── pending.py     #   generated-but-undelivered replies (retry store)
 ├── agents/            # agent-facing layer — one module per capability
-│   └── qwen.py        #   prompt building, headless qwen runs, message handling
+│   ├── qwen.py        #   prompt building, headless qwen runs, message handling
+│   ├── approval_gate.py  # PreToolUse hook: writes a request, waits for a decision
+│   └── approvals.py   #   bridges approval requests/decisions to the email thread
 ├── tests/
 │   └── test_email_agent.py   # offline test suite (no network, no mailbox)
 ├── setup.sh           # venv + deps + config scaffold
