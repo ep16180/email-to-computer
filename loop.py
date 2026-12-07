@@ -62,6 +62,15 @@ def main():
                     "anything this user account can; agent_cwd (%s) is a convention, "
                     "not a sandbox — see README 'Security' for isolation options",
                     config.AGENT_CWD)
+    if config.APPROVAL_MODE == "confirm":
+        if config.APPROVAL_TIMEOUT >= config.QWEN_TIMEOUT:
+            log.warning("approval_timeout (%ss) >= qwen_timeout (%ss): a waiting "
+                        "approval can be killed mid-wait — raise qwen_timeout",
+                        config.APPROVAL_TIMEOUT, config.QWEN_TIMEOUT)
+        for stale in config.APPROVALS_DIR.glob("*"):
+            stale.unlink(missing_ok=True)
+        log.info("approval_mode=confirm: gated tools %s, reply window %ss",
+                 config.APPROVAL_TOOLS, config.APPROVAL_TIMEOUT)
     while True:
         try:
             poll_once(svc, labels, thread_sessions)
