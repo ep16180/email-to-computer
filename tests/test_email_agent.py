@@ -193,8 +193,131 @@ refs = core_gmail.fetch_unprocessed(svcA)
 q = svcA.u.msgs.q[0]
 check("query has domain clause", "from:fusdk12.net" in q and "in:anywhere" in q
       and "-label:QwenProcessed" in q, q)
+check("query excludes failed label", "-label:QwenSendFailed" in q, q)
 check("maxResults capped", svcA.u.msgs.q[1] == core_config.MAX_MESSAGES_PER_PASS)
 check("refs returned", refs == [{"id": "m1"}])
+
+# ---------- ensure_labels ----------
+print("[ensure_labels]")
+class FakeLabelOp:
+    def __init__(self, result): self._r = result
+    def execute(self): return self._r
+class FakeLabelsRes:
+    def __init__(self): self.store = {"QwenProcessed": "p1"}
+    def list(self, userId):
+        return FakeLabelOp({"labels": [{"name": n, "id": i} for n, i in self.store.items()]})
+    def create(self, userId, body):
+        self.store[body["name"]] = "created-" + body["name"]
+        return FakeLabelOp({"id": self.store[body["name"]]})
+class FakeSvcLabels:
+    def __init__(self): self.l = FakeLabelsRes()
+    def users(self): return self
+    def labels(self): return self.l
+svcL = FakeSvcLabels()
+labels = core_gmail.ensure_labels(svcL)
+check("existing label reused", labels.get("QwenProcessed") == "p1", str(labels))
+check("missing label created", labels.get("QwenSendFailed") == "created-QwenSendFailed",
+      str(labels))
+
+# ---------- pending store ----------
+print("[pending]")
+from core import pending as core_pending
+with tempfile.TemporaryDirectory() as td:
+    orig_pending = core_pending.PENDING_FILE
+    core_pending.PENDING_FILE = Path(td) / "send_pending.json"
+    check("load missing -> {}", core_pending.load_pending() == {})
+    core_pending.save_pending({"m1": {"reply": "r", "attempts": 1}})
+    check("roundtrip", core_pending.load_pending() == {"m1": {"reply": "r", "attempts": 1}})
+    check("no tmp leftover", not (Path(td) / "send_pending.tmp").exists())
+    core_pending.delete_pending("m1")
+    check("delete", core_pending.load_pending() == {})
+    core_pending.delete_pending("nonexistent")  # must not raise
+    check("delete missing ok", True)
+    core_pending.PENDING_FILE = orig_pending
+
+# ---------- handle_message: send failure retry ----------
+print("[handle_message retry]")
+src_msg = EmailMessage()
+src_msg["From"] = "ethpen077@fusdk12.net"
+src_msg["Subject"] = "retrytest"
+src_msg["Message-ID"] = "<m1@example.com>"
+src_msg.set_content("do the thing")
+SRC_RAW = base64.urlsafe_b64encode(src_msg.as_bytes()).decode()
+
+class FakeOp:
+    def __init__(self, result): self._r = result
+    def execute(self): return self._r
+class FakeMessages3:
+    def __init__(self): self.labeled = []
+    def get(self, userId, id, format):
+        return FakeOp({"raw": SRC_RAW, "threadId": "t-retry"})
+    def modify(self, userId, id, body):
+        self.labeled.append((id, body["addLabelIds"][0]))
+        return FakeOp({})
+class FakeUsers3:
+    def __init__(self): self.msgs = FakeMessages3()
+    def messages(self): return self.msgs
+class FakeSvc3:
+    def __init__(self): self.u = FakeUsers3()
+    def users(self): return self.u
+
+LABELS = {"QwenProcessed": "P", "QwenSendFailed": "F"}
+agent_calls = []
+orig_run_qwen = qwen.run_qwen
+qwen.run_qwen = lambda *a, **k: (agent_calls.append(1), "RETRIED ANSWER")[1]
+orig_send = core_gmail.send_reply
+send_state = {"fail_until": 0, "sent": []}
+def flaky_send(svc, to, subject, body, thread_id, irt, refs):
+    send_state["fail_until"] -= 1
+    if send_state["fail_until"] >= 0:
+        raise RuntimeError("transient gmail failure")
+    send_state["sent"].append(body)
+core_gmail.send_reply = flaky_send
+
+with tempfile.TemporaryDirectory() as td:
+    orig_pending2 = core_pending.PENDING_FILE
+    orig_sess_file = core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(td) / "send_pending.json"
+    core_sessions.SESSIONS_FILE = Path(td) / "sessions.json"
+    qwen.MAX_SEND_ATTEMPTS = 3
+
+    svc3 = FakeSvc3()
+    thread_sessions = {}
+
+    # pass 1: agent runs, send fails -> reply cached, no label
+    send_state["fail_until"] = 1  # first send call fails
+    qwen.handle_message(svc3, {"id": "m1"}, LABELS, thread_sessions)
+    check("send failure: reply cached", core_pending.load_pending().get("m1", {}).get("reply")
+          == "RETRIED ANSWER")
+    check("send failure: not marked", svc3.u.msgs.labeled == [], str(svc3.u.msgs.labeled))
+
+    # pass 2: retry path sends cached reply without re-running the agent
+    send_state["fail_until"] = -1  # sends succeed now
+    qwen.handle_message(svc3, {"id": "m1"}, LABELS, thread_sessions)
+    check("retry: agent not re-run", len(agent_calls) == 1, str(agent_calls))
+    check("retry: reply delivered", len(send_state["sent"]) == 1)
+    check("retry: marked processed", svc3.u.msgs.labeled == [("m1", "P")],
+          str(svc3.u.msgs.labeled))
+    check("retry: pending cleared", core_pending.load_pending() == {})
+
+    # give-up path: every send fails; after MAX_SEND_ATTEMPTS the failed label lands
+    svc3b = FakeSvc3()
+    agent_calls.clear()
+    send_state["fail_until"] = 10
+    core_pending.save_pending({"m2": {"msg_id": "m2", "to": "ethpen077@fusdk12.net",
+                                      "subject": "s", "reply": "cached", "thread_id": "t2",
+                                      "in_reply_to": "", "references": "", "attempts": 2}})
+    qwen.MAX_SEND_ATTEMPTS = 3  # attempts 3 >= 3 -> give up
+    qwen.handle_message(svc3b, {"id": "m2"}, LABELS, {})
+    check("give-up: failed label applied", svc3b.u.msgs.labeled == [("m2", "F")],
+          str(svc3b.u.msgs.labeled))
+    check("give-up: agent never ran", agent_calls == [])
+    check("give-up: pending cleared", core_pending.load_pending() == {})
+
+    core_pending.PENDING_FILE = orig_pending2
+    core_sessions.SESSIONS_FILE = orig_sess_file
+qwen.run_qwen = orig_run_qwen
+core_gmail.send_reply = orig_send
 
 # ---------- _tool_input_summary ----------
 print("[_tool_input_summary]")

@@ -25,6 +25,9 @@ you@anywhere ◀──reply───────┘  in-thread, from the daemon 
   text output streams to the log in real time (reasoning/thoughts are not logged).
 - **Proper threading** — replies carry `In-Reply-To`/`References`/`threadId`, so chains stay
   coherent in any mail client.
+- **Retry-safe replies** — if sending a reply fails, the answer is cached and re-sent on later
+  polls without re-running the agent; after repeated failures the message is labeled
+  `QwenSendFailed` instead of silently dropping the reply.
 - **Service installers** — macOS launchd and Linux systemd via one script.
 - **Model-agnostic** — anything Qwen Code supports (Gemini free tier, OpenRouter, local
   models, ...). The daemon just shells out to `qwen`.
@@ -85,6 +88,7 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `qwen_bin` | `qwen` | Path/name of the qwen binary (resolved via `PATH`). |
 | `qwen_timeout` | `900` | Seconds before a stuck agent run is killed (error is emailed back). |
 | `max_messages_per_pass` | `20` | Cap on messages processed per poll. |
+| `max_send_attempts` | `3` | Reply-send tries before a message is labeled `QwenSendFailed`. |
 | `model` | `null` | Optional qwen model override (`-m`). |
 | `qwen_args` | `[]` | Extra CLI args appended to every qwen invocation. |
 | `log_file` | `null` | Optional additional log file (stderr is always logged). |
@@ -122,7 +126,16 @@ tmux attach -t email-agent         # Ctrl-b d to detach
 ```
 
 The script generates the unit file with your absolute paths baked in, starts it, and points
-logs at `agent.log`. On Linux, user services survive logout if lingering is enabled:
+logs at `agent.log`. Both platforms restart the daemon on crash (`KeepAlive` with a 10s
+throttle on launchd, `Restart=always` with a 5s delay under systemd) and start it at login,
+so it survives reboots.
+
+**Double-poll guard:** if a manually started `loop.py` (terminal, tmux, screen) is already
+running, the installer **refuses to proceed** — two daemons would poll the same mailbox and
+send duplicate replies. Stop the manual instance first (e.g.
+`tmux kill-session -t email-agent`), or re-run with `FORCE=1` if you know what you are doing.
+
+On Linux headless servers, user services survive logout if lingering is enabled:
 `sudo loginctl enable-linger $USER`.
 
 ## Models & rate limits
@@ -146,11 +159,20 @@ logs at `agent.log`. On Linux, user services survive logout if lingering is enab
 
 - **The allowlist is the only gate.** Anyone you list in `allowed_senders` can make your
   machine run an agent. List only yourself.
-- `bypass_permissions` means the agent can do anything your user account can — `agent_cwd`
-  is a convention, **not a sandbox**. For real isolation, run the daemon on a dedicated
-  machine, VM, or container (the daemon itself is tiny; point `qwen_bin`/`agent_cwd`
-  accordingly), or lower `permission_mode` (note: in `-p` mode nothing can answer approval
-  prompts, so restricted modes will fail tool-using tasks).
+- **Write isolation is a deliberate choice, made via `permission_mode`.** With the default
+  `bypass_permissions`, the agent can do anything your user account can — `agent_cwd` is a
+  convention, **not a sandbox** (the daemon logs a startup warning when this mode is active).
+  Options, in rough order of isolation:
+
+  | Option | Isolation | Cost |
+  |---|---|---|
+  | `bypass_permissions` (default) | none beyond the user account | none; fully capable agent |
+  | `permission_mode: "accept_edits"` | auto-approves file edits, still asks for shell/etc. | in `-p` mode nothing can answer prompts, so tool-using tasks will stall/fail |
+  | Daemon on a dedicated machine / VM / remote host | full OS boundary | the agent runs *there*, not on your main machine; point `qwen_bin`/`agent_cwd` at it |
+  | Container (Docker) around the whole daemon+agent setup | filesystem/process boundary | most setup work; mount only the workspace you want the agent to see |
+
+  The daemon itself is tiny — for the last two options, install it where you want the agent
+  to run, not where you keep your data.
 - Never commit `credentials.json`, `token.json`, or `config.json` — all gitignored.
 - Errors are emailed back to the sender, so a broken run never fails silently.
 
@@ -161,6 +183,8 @@ logs at `agent.log`. On Linux, user services survive logout if lingering is enab
 | `403: access_denied` at auth | Add the signing-in account as a **test user**; confirm the `gmail.modify` scope is under Data Access; make sure the browser is signed in as the *daemon* mailbox (incognito helps). |
 | App name rejected in Console | Avoid "Google"/"Gmail"/trademarks, URLs, and heavy punctuation. |
 | Email never picked up | Check the daemon's **spam folder** behavior is handled (`in:anywhere` is used); verify the sender is in `allowed_senders`; check `agent.log`. The `QwenProcessed` label marks handled mail — remove it from a message to reprocess it. |
+| No reply arrived | If sending failed repeatedly the message carries a `QwenSendFailed` label and the answer is in the log. Remove the label to force a fresh retry; failed replies are cached in `send_pending.json` and re-sent automatically (up to `max_send_attempts`). |
+| Two instances / duplicate replies | Stop manual runs before installing the service (`tmux kill-session -t email-agent`); the installer refuses to install while a `loop.py` is running unless `FORCE=1`. |
 | Agent answer unrelated to my email | The message was processed in an old thread's session (Gmail groups by subject too). Use a **fresh subject** for a fresh conversation, or delete that thread's entry in `sessions.json`. |
 | Reply contains process narration | Prompt hygiene handles most cases; if a model still rambles, try a different `model` or add instructions in `qwen_args`. |
 | Daemon dead >7 days → auth errors | Re-run `core/auth.py`. |
@@ -185,11 +209,12 @@ email-agent/
 │   ├── auth.py        #   one-time OAuth bootstrap → token.json
 │   ├── gmail.py       #   Gmail API: labels, fetch, in-thread send, marking
 │   ├── parse.py       #   MIME parsing: body, attachments, quote stripping
-│   └── sessions.py    #   thread→session persistence (atomic writes)
+│   ├── sessions.py    #   thread→session persistence (atomic writes)
+│   └── pending.py     #   generated-but-undelivered replies (retry store)
 ├── agents/            # agent-facing layer — one module per capability
 │   └── qwen.py        #   prompt building, headless qwen runs, message handling
 ├── tests/
-│   └── test_loop.py   # offline test suite (no network, no mailbox)
+│   └── test_email_agent.py   # offline test suite (no network, no mailbox)
 ├── setup.sh           # venv + deps + config scaffold
 ├── services/
 │   └── install-service.sh   # launchd / systemd install & uninstall
@@ -203,7 +228,8 @@ they import `core` for parsing/sessions/sending and get routing from
 `loop.py`. They never touch Gmail internals or another agent's code.
 
 Runtime artifacts (all gitignored): `credentials.json`, `token.json`, `config.json`,
-`sessions.json` (thread→session map), `agent.log`, `attachments/`.
+`sessions.json` (thread→session map), `send_pending.json` (undelivered replies awaiting
+retry), `agent.log`, `attachments/`.
 
 ## License
 

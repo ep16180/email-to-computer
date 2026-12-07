@@ -20,7 +20,7 @@ from core import config, gmail, sessions
 log = logging.getLogger("email-agent")
 
 
-def poll_once(svc, label_id, thread_sessions):
+def poll_once(svc, labels, thread_sessions):
     refs = gmail.fetch_unprocessed(svc)
     if not refs:
         log.debug("no unprocessed messages")
@@ -28,7 +28,7 @@ def poll_once(svc, label_id, thread_sessions):
     log.info("found %d unprocessed message(s)", len(refs))
     for ref in refs:
         try:
-            qwen.handle_message(svc, ref, label_id, thread_sessions)
+            qwen.handle_message(svc, ref, labels, thread_sessions)
         except Exception:
             log.exception("unhandled error processing message %s", ref.get("id"))
 
@@ -53,13 +53,18 @@ def main():
         )
     thread_sessions = sessions.load_sessions()
     svc = gmail.make_service()
-    label_id = gmail.ensure_label(svc)
+    labels = gmail.ensure_labels(svc)
     log.info("email agent started: from=%s allowlist=%s cwd=%s poll=%ss",
              config.FROM_ADDRESS or "(authenticated user)",
              sorted(config.ALLOWED_SENDERS), config.AGENT_CWD, config.POLL_SECONDS)
+    if config.PERMISSION_MODE == "bypass_permissions":
+        log.warning("permission_mode=bypass_permissions: the agent can read and write "
+                    "anything this user account can; agent_cwd (%s) is a convention, "
+                    "not a sandbox — see README 'Security' for isolation options",
+                    config.AGENT_CWD)
     while True:
         try:
-            poll_once(svc, label_id, thread_sessions)
+            poll_once(svc, labels, thread_sessions)
         except Exception:
             log.exception("poll pass failed; retrying")
             try:

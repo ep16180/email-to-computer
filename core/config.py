@@ -12,8 +12,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_FILE = ROOT / "config.json"
 SESSIONS_FILE = ROOT / "sessions.json"
+PENDING_FILE = ROOT / "send_pending.json"
 ATTACHMENT_DIR = ROOT / "attachments"
 PROCESSED_LABEL = "QwenProcessed"
+FAILED_LABEL = "QwenSendFailed"
 
 DEFAULTS = {
     "allowed_senders": [],       # required: addresses allowed to command the agent
@@ -24,6 +26,7 @@ DEFAULTS = {
     "qwen_bin": "qwen",
     "qwen_timeout": 900,
     "max_messages_per_pass": 20,
+    "max_send_attempts": 3,      # reply-send tries before the message is labeled failed
     "model": None,               # optional qwen -m override
     "qwen_args": [],             # extra CLI args appended to every qwen call
     "log_file": None,            # optional additional log destination
@@ -56,3 +59,4 @@ AGENT_CWD = os.path.expanduser(str(CFG["agent_cwd"]))
 PERMISSION_MODE = str(CFG["permission_mode"])
 QWEN_TIMEOUT = int(CFG["qwen_timeout"])
 MAX_MESSAGES_PER_PASS = int(CFG["max_messages_per_pass"])
+MAX_SEND_ATTEMPTS = int(CFG["max_send_attempts"])
