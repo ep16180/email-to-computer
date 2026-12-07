@@ -6,6 +6,7 @@ sessions.json.tmp
 send_pending.json
 send_pending.json.tmp
 approvals/
+approval_settings.json
 .venv/
 attachments/
 __pycache__/

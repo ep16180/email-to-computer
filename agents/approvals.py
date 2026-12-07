@@ -91,6 +91,8 @@ class ApprovalsManager:
                 request = json.loads(req_path.read_text())
             except (OSError, json.JSONDecodeError):
                 continue
+            if not isinstance(request, dict) or "tool_name" not in request:
+                continue  # not a gate request (stray file in the dir)
             self._counter += 1
             body = (
                 f"[approval {self._counter}] The agent wants to run:\n\n"
@@ -141,11 +143,24 @@ class ApprovalsManager:
             gmail.mark_message(self.svc, msg_id, self.labels[PROCESSED_LABEL])
             log.info("approval %s for %s (reply %r)", decision, rid, word)
 
+    def _valid_requests(self):
+        """Request files (JSON with tool_name), oldest first. Stray files skipped."""
+        out = []
+        for p in self.dir.glob("*.json"):
+            try:
+                data = json.loads(p.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict) and "tool_name" in data:
+                out.append(p)
+        out.sort(key=lambda p: p.stat().st_mtime)
+        return out
+
     def _oldest_pending(self):
-        pending = [p for p in self.dir.glob("*.json")
-                   if not (self.dir / f"{p.stem}.decision").exists()]
-        pending.sort(key=lambda p: p.stat().st_mtime)
-        return pending[0].stem if pending else None
+        for p in self._valid_requests():
+            if not (self.dir / f"{p.stem}.decision").exists():
+                return p.stem
+        return None
 
     def _list_thread_msg_ids(self):
         # messages.list has no threadId param; a thread's messages come
