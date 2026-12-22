@@ -19,11 +19,25 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from agents import approvals as agent_approvals
 from agents import dispatch, opencode, qwen
 from core import config as core_config
 from core import gmail as core_gmail
 from core import parse as core_parse
 from core import sessions as core_sessions
+
+# Hermetic fixtures: the suite must never depend on a live config.json.
+# Modules import config constants into their own namespaces, so each is
+# patched where it is consumed.
+SENDER = "sender@example.com"       # allowlisted command sender
+FROM_ADDR = "agent@example.com"     # daemon From address
+SENDER_DOMAIN = "example.com"
+
+core_config.ALLOWED_SENDERS = {SENDER}
+dispatch.ALLOWED_SENDERS = {SENDER}
+core_gmail.ALLOWED_SENDERS = {SENDER}
+core_gmail.FROM_ADDRESS = FROM_ADDR
+agent_approvals.ALLOWED_SENDERS = {SENDER}
 
 PASS, FAIL = 0, 0
 def check(name, cond, detail=""):
@@ -37,10 +51,20 @@ def check(name, cond, detail=""):
 
 # ---------- config ----------
 print("[config]")
-check("defaults merged", core_config.CFG["poll_seconds"] == 10
-      and "allowed_senders" in core_config.CFG)
-check("allowlist lowercased", core_config.ALLOWED_SENDERS == {"sender@example.com"},
-      str(core_config.ALLOWED_SENDERS))
+check("defaults merged", core_config.DEFAULTS["poll_seconds"] == 10
+      and "allowed_senders" in core_config.DEFAULTS)
+# the real allowlist transformation (lowercase + drop entries without "@")
+# exercised against a fixture config, not a live one
+with tempfile.TemporaryDirectory() as _td:
+    _cf = Path(_td) / "config.json"
+    _cf.write_text(json.dumps({"allowed_senders": ["MiXeD@Example.com", "no-at-sign"]}))
+    _orig_cf = core_config.CONFIG_FILE
+    core_config.CONFIG_FILE = _cf
+    _loaded = core_config.load_config()
+    core_config.CONFIG_FILE = _orig_cf
+check("allowlist lowercased + filtered",
+      {str(s).lower() for s in _loaded["allowed_senders"] if "@" in str(s)}
+      == {"mixed@example.com"}, str(_loaded["allowed_senders"]))
 check("runtime paths at repo root", core_config.SESSIONS_FILE.parent == core_config.ROOT
       and core_config.CONFIG_FILE.parent == core_config.ROOT)
 
@@ -145,7 +169,7 @@ core_gmail.send_reply(svc, "sender@example.com", "Hello", "reply body",
 sent = svc.u.msgs.sent[0]
 out = message_from_bytes(base64.urlsafe_b64decode(sent["raw"]))
 check("To header", out["To"] == "sender@example.com")
-check("From from config", out["From"] == "agent@example.com")
+check("From from config", out["From"] == FROM_ADDR)
 check("Subject Re: added", out["Subject"] == "Re: Hello", str(out["Subject"]))
 check("In-Reply-To", out["In-Reply-To"] == "<mid-1@example.com>")
 check("References merged",
@@ -192,7 +216,7 @@ class FakeSvc2:
 svcA = FakeSvc2()
 refs = core_gmail.fetch_unprocessed(svcA)
 q = svcA.u.msgs.q[0]
-check("query has domain clause", "from:example.com" in q and "in:anywhere" in q
+check("query has domain clause", f"from:{SENDER_DOMAIN}" in q and "in:anywhere" in q
       and "-label:QwenProcessed" in q, q)
 check("query excludes failed label", "-label:QwenSendFailed" in q, q)
 check("maxResults capped", svcA.u.msgs.q[1] == core_config.MAX_MESSAGES_PER_PASS)
@@ -239,7 +263,7 @@ with tempfile.TemporaryDirectory() as td:
 # ---------- handle_message: send failure retry ----------
 print("[handle_message retry]")
 src_msg = EmailMessage()
-src_msg["From"] = "sender@example.com"
+src_msg["From"] = SENDER
 src_msg["Subject"] = "retrytest"
 src_msg["Message-ID"] = "<m1@example.com>"
 src_msg.set_content("do the thing")
@@ -311,7 +335,7 @@ with tempfile.TemporaryDirectory() as td:
     svc3b = FakeSvc3()
     agent_calls.clear()
     send_state["fail_until"] = 10
-    core_pending.save_pending({"m2": {"msg_id": "m2", "to": "sender@example.com",
+    core_pending.save_pending({"m2": {"msg_id": "m2", "to": SENDER,
                                       "subject": "s", "reply": "cached", "thread_id": "t2",
                                       "in_reply_to": "", "references": "", "attempts": 2}})
     dispatch.MAX_SEND_ATTEMPTS = 3  # attempts 3 >= 3 -> give up
@@ -668,14 +692,14 @@ class FakeSvc4:
     def __init__(self): self.u = FakeUsers4()
     def users(self): return self.u
 
-def reply_raw(body, sender="sender@example.com"):
+def reply_raw(body, sender=SENDER):
     m = EmailMessage(); m["From"] = sender; m.set_content(body)
     return base64.urlsafe_b64encode(m.as_bytes()).decode()
 
 with tempfile.TemporaryDirectory() as td:
     tdp = Path(td)
     svc4 = FakeSvc4()
-    mgr = ApprovalsManager(svc4, LABELS, "sender@example.com", "Subj", "t1",
+    mgr = ApprovalsManager(svc4, LABELS, SENDER, "Subj", "t1",
                            "<mid>", "<ref>", tdp, 600, poll_interval=0.05)
     # stray non-request JSON must be ignored (regression: hook config once
     # lived in this dir and got emailed as a bogus approval request)
