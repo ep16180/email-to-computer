@@ -90,7 +90,7 @@ def main():
                  config.APPROVAL_TOOLS, config.APPROVAL_TIMEOUT)
     while True:
         try:
-            poll_once(svc, labels, thread_sessions)
+            poll_once(svc, labels, thread_sessions, backend)
         except Exception:
             log.exception("poll pass failed; retrying")
             try:
