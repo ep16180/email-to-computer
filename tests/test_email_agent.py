@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents import qwen
+from agents import dispatch, opencode, qwen
 from core import config as core_config
 from core import gmail as core_gmail
 from core import parse as core_parse
@@ -265,8 +265,8 @@ class FakeSvc3:
 LABELS = {"QwenProcessed": "P", "QwenSendFailed": "F"}
 # hermetic: don't let a live config.json with confirm/tools modes leak into
 # these tests (they use fake senders/services and the real approvals dir)
-orig_apmode, orig_prog = qwen.APPROVAL_MODE, qwen.PROGRESS_UPDATES
-qwen.APPROVAL_MODE, qwen.PROGRESS_UPDATES = "off", "off"
+orig_apmode, orig_prog = dispatch.APPROVAL_MODE, dispatch.PROGRESS_UPDATES
+dispatch.APPROVAL_MODE, dispatch.PROGRESS_UPDATES = "off", "off"
 agent_calls = []
 orig_run_qwen = qwen.run_qwen
 qwen.run_qwen = lambda *a, **k: (agent_calls.append(1), "RETRIED ANSWER")[1]
@@ -284,21 +284,23 @@ with tempfile.TemporaryDirectory() as td:
     orig_sess_file = core_sessions.SESSIONS_FILE
     core_pending.PENDING_FILE = Path(td) / "send_pending.json"
     core_sessions.SESSIONS_FILE = Path(td) / "sessions.json"
-    qwen.MAX_SEND_ATTEMPTS = 3
+    dispatch.MAX_SEND_ATTEMPTS = 3
 
     svc3 = FakeSvc3()
     thread_sessions = {}
 
     # pass 1: agent runs, send fails -> reply cached, no label
     send_state["fail_until"] = 1  # first send call fails
-    qwen.handle_message(svc3, {"id": "m1"}, LABELS, thread_sessions)
+    dispatch.handle_message(svc3, {"id": "m1"}, LABELS, thread_sessions, qwen)
+    check("session id created via backend", thread_sessions.get("t-retry"),
+          str(thread_sessions))
     check("send failure: reply cached", core_pending.load_pending().get("m1", {}).get("reply")
           == "RETRIED ANSWER")
     check("send failure: not marked", svc3.u.msgs.labeled == [], str(svc3.u.msgs.labeled))
 
     # pass 2: retry path sends cached reply without re-running the agent
     send_state["fail_until"] = -1  # sends succeed now
-    qwen.handle_message(svc3, {"id": "m1"}, LABELS, thread_sessions)
+    dispatch.handle_message(svc3, {"id": "m1"}, LABELS, thread_sessions, qwen)
     check("retry: agent not re-run", len(agent_calls) == 1, str(agent_calls))
     check("retry: reply delivered", len(send_state["sent"]) == 1)
     check("retry: marked processed", svc3.u.msgs.labeled == [("m1", "P")],
@@ -312,17 +314,48 @@ with tempfile.TemporaryDirectory() as td:
     core_pending.save_pending({"m2": {"msg_id": "m2", "to": "sender@example.com",
                                       "subject": "s", "reply": "cached", "thread_id": "t2",
                                       "in_reply_to": "", "references": "", "attempts": 2}})
-    qwen.MAX_SEND_ATTEMPTS = 3  # attempts 3 >= 3 -> give up
-    qwen.handle_message(svc3b, {"id": "m2"}, LABELS, {})
+    dispatch.MAX_SEND_ATTEMPTS = 3  # attempts 3 >= 3 -> give up
+    dispatch.handle_message(svc3b, {"id": "m2"}, LABELS, {}, qwen)
     check("give-up: failed label applied", svc3b.u.msgs.labeled == [("m2", "F")],
           str(svc3b.u.msgs.labeled))
     check("give-up: agent never ran", agent_calls == [])
     check("give-up: pending cleared", core_pending.load_pending() == {})
 
+    # opencode backend through the same dispatcher: session ids carry the ses_ prefix
+    send_state["fail_until"] = -1  # sends succeed again
+    send_state["sent"] = []
+    class FakeOpencodeBackend:
+        name = "opencode"
+        timeout = 5
+        supports_approvals = False
+        @staticmethod
+        def new_session_id():
+            return opencode.new_session_id()
+        @staticmethod
+        def run_agent(prompt, session_id, resume, attachments=(), on_event=None):
+            agent_calls.append(("opencode", session_id, resume))
+            return "OPENCODE ANSWER"
+
+    svc3c = FakeSvc3()
+    agent_calls.clear()
+    ts3 = {}
+    dispatch.handle_message(svc3c, {"id": "m3"}, LABELS, ts3, FakeOpencodeBackend)
+    check("opencode backend: session id starts with ses_",
+          str(ts3.get("t-retry", "")).startswith("ses_"), str(ts3))
+    check("opencode backend: reply delivered",
+          any("OPENCODE ANSWER" in s for s in send_state["sent"]), str(send_state["sent"]))
+    check("opencode backend: fresh session on first pass",
+          agent_calls and agent_calls[0][2] is False, str(agent_calls))
+    # second message in the same thread resumes the same session
+    dispatch.handle_message(svc3c, {"id": "m4"}, LABELS, ts3, FakeOpencodeBackend)
+    check("opencode backend: same thread resumes session",
+          agent_calls[-1][1] == ts3["t-retry"] and agent_calls[-1][2] is True,
+          str(agent_calls))
+
     core_pending.PENDING_FILE = orig_pending2
     core_sessions.SESSIONS_FILE = orig_sess_file
 qwen.run_qwen = orig_run_qwen
-qwen.APPROVAL_MODE, qwen.PROGRESS_UPDATES = orig_apmode, orig_prog
+dispatch.APPROVAL_MODE, dispatch.PROGRESS_UPDATES = orig_apmode, orig_prog
 core_gmail.send_reply = orig_send
 
 # ---------- _tool_input_summary ----------
@@ -332,9 +365,9 @@ check("non-dict truncated", len(qwen._tool_input_summary("x" * 300, 120)) <= 120
 
 # ---------- build_prompt ----------
 print("[build_prompt]")
-p = qwen.build_prompt("a@b.c", "Subj", "do the thing", 0)
+p = dispatch.build_prompt("a@b.c", "Subj", "do the thing", 0)
 check("prompt has sender+subject+body", "a@b.c" in p and "Subj" in p and "do the thing" in p)
-p2 = qwen.build_prompt("a@b.c", "s", "", 2)
+p2 = dispatch.build_prompt("a@b.c", "s", "", 2)
 check("attachment note when count>0", "2 attachment(s)" in p2)
 check("empty body placeholder", "(empty body)" in p2)
 
@@ -420,12 +453,103 @@ check("resume fail -> fresh session", out == "FRESH SESSION OK", repr(out))
 
 qwen.QWEN_BIN = orig_bin
 
+# ---------- opencode backend ----------
+print("[opencode backend]")
+check("backend name", opencode.name == "opencode")
+check("email approval gates not claimed", opencode.supports_approvals is False)
+check("session id starts with ses_", opencode.new_session_id().startswith("ses_"),
+      opencode.new_session_id())
+check("timeout resolved", opencode.OPENCODE_TIMEOUT > 0, str(opencode.OPENCODE_TIMEOUT))
+
+args = opencode.build_args("ses_x", attachments=[Path("/tmp/a.txt")])
+check("run subcommand", args[1] == "run", str(args))
+check("json event format", "--format" in args
+      and args[args.index("--format") + 1] == "json", str(args))
+check("session passed through", "--session" in args
+      and args[args.index("--session") + 1] == "ses_x", str(args))
+check("attachment passed as --file", "--file" in args
+      and args[args.index("--file") + 1] == "/tmp/a.txt", str(args))
+check("--auto matches config flag", ("--auto" in args) == opencode.OPENCODE_AUTO_APPROVE,
+      str(args))
+
+fake_oc = Path(fake_dir) / "fake-opencode"
+fake_oc.write_text("""#!/usr/bin/env python3
+import json, sys
+args = sys.argv
+sid = args[args.index("--session") + 1] if "--session" in args else ""
+if sid.startswith("ses_hang"):
+    import time; time.sleep(30)
+if sid == "BAD":
+    print("bad session", file=sys.stderr)
+    sys.exit(1)
+def ev(t, **kw):
+    print(json.dumps({"type": t, **kw}))
+ev("step_start", part={"type": "step-start"})
+ev("text", part={"type": "text", "text": "let me look at that"})
+ev("tool_use", part={"type": "tool", "tool": "read",
+                     "state": {"status": "completed", "input": {"path": "f"},
+                               "output": "contents"}})
+ev("text", part={"type": "text", "text": "FINAL OPENCODE ANSWER"})
+sys.exit(0)
+""")
+fake_oc.chmod(0o755)
+
+events = []
+proc = subprocess.Popen([str(fake_oc), "ok"], stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+text = opencode._consume_stream(proc, on_event=lambda k, p: events.append((k, p)))
+check("opencode final answer = text after last tool", text == "FINAL OPENCODE ANSWER",
+      repr(text))
+kinds = [k for k, _ in events]
+check("opencode tool event emitted", "tool" in kinds, str(kinds))
+check("opencode text event emitted", "text" in kinds, str(kinds))
+tool_ev = next(p for k, p in events if k == "tool")
+check("opencode tool payload has name+input",
+      tool_ev["name"] == "read" and tool_ev["input"] == {"path": "f"}, str(tool_ev))
+
+# narration before a tool call is dropped from the answer
+proc2 = subprocess.Popen([str(fake_oc), "ok"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+text2 = opencode._consume_stream(proc2)
+check("pre-tool narration not in answer", "let me look" not in (text2 or ""), repr(text2))
+
+orig_oc_bin, orig_oc_cwd, orig_oc_timeout = (opencode.OPENCODE_BIN, opencode.AGENT_CWD,
+                                             opencode.OPENCODE_TIMEOUT)
+with tempfile.TemporaryDirectory() as td:
+    opencode.OPENCODE_BIN = str(fake_oc)
+    opencode.AGENT_CWD = td
+    out = opencode._run_opencode("do it", "ses_ok", resume=False)
+    check("run_agent stream path", out == "FINAL OPENCODE ANSWER", repr(out))
+
+    out = opencode._run_opencode("do it", "BAD", resume=True)
+    # ^ BAD session: fake exits non-zero only for that literal id; the retry
+    # gets a fresh id, so this must succeed on the retry
+    check("resume fail -> fresh session", out == "FINAL OPENCODE ANSWER", repr(out))
+
+    opencode.OPENCODE_TIMEOUT = 1
+    t0 = time.time()
+    try:
+        opencode._run_opencode("do it", "ses_hang", resume=False)
+        # make the fake hang
+        check("watchdog kills hang", False, "no exception")
+    except subprocess.TimeoutExpired:
+        check("watchdog kills hang", time.time() - t0 < 5)
+    opencode.OPENCODE_TIMEOUT = orig_oc_timeout
+opencode.OPENCODE_BIN, opencode.AGENT_CWD = orig_oc_bin, orig_oc_cwd
+
 # ---------- config: new keys ----------
 print("[progress/approval config]")
 check("progress_updates default off", core_config.DEFAULTS["progress_updates"] == "off")
 check("approval_mode default off", core_config.DEFAULTS["approval_mode"] == "off")
 check("approval_tools default", core_config.DEFAULTS["approval_tools"] == ["Bash", "Write", "Edit"],
       str(core_config.DEFAULTS["approval_tools"]))
+check("agent backend default qwen", core_config.DEFAULTS["agent"] == "qwen")
+check("opencode defaults",
+      core_config.DEFAULTS["opencode_bin"] == "opencode"
+      and core_config.DEFAULTS["opencode_auto_approve"] is True
+      and core_config.DEFAULTS["opencode_model"] is None
+      and core_config.DEFAULTS["opencode_timeout"] is None,
+      str({k: v for k, v in core_config.DEFAULTS.items() if k.startswith("opencode")}))
 
 # ---------- approval_gate.py (subprocess) ----------
 print("[approval_gate]")
@@ -453,8 +577,13 @@ def run_gate(dirpath, env_timeout="60", event=GATE_EVENT, decision=None):
             time.sleep(0.05)
         assert rid, "gate never wrote a request file"
         (tdp / f"{rid}.decision").write_text(decision)
-    out, err = proc.communicate(timeout=30)
-    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+    # NB: not communicate() — stdin is already closed and Python 3.12+
+    # raises ValueError trying to flush it; the gate writes only short
+    # stderr lines, so wait-then-read cannot overflow the pipe buffers
+    rc = proc.wait(timeout=30)
+    out = proc.stdout.read()
+    err = proc.stderr.read()
+    return subprocess.CompletedProcess(proc.args, rc, out, err)
 with tempfile.TemporaryDirectory() as td:
     r = run_gate(td, decision="allow")
     check("gate allow -> exit 0", r.returncode == 0, r.stderr)

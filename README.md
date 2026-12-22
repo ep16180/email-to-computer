@@ -1,48 +1,54 @@
-# Email Agent — Qwen Code over Gmail
+# Email Agent — Qwen Code or OpenCode over Gmail
 
-Turn a Gmail mailbox into a remote control for [Qwen Code](https://github.com/QwenLM/qwen-code):
-email a request from an allowlisted address, and a daemon running Qwen Code on your machine
+Turn a Gmail mailbox into a remote control for a local coding agent —
+[Qwen Code](https://github.com/QwenLM/qwen-code) or [OpenCode](https://opencode.ai):
+email a request from an allowlisted address, and a daemon running the agent on your machine
 handles it and replies **in the same email thread**. No web UI — email *is* the interface.
 
 ```
 you@anywhere ──email──▶ daemon mailbox (Gmail)
                             │  daemon polls every Ns (Gmail API)
-                            │  per-thread qwen session, attachments included
-                            │  live action log (stream-json)
+                            │  per-thread agent session, attachments included
+                            │  live action log (event stream)
 you@anywhere ◀──reply───────┘  in-thread, from the daemon mailbox
 ```
 
 ## Features
 
-- **Persistent per-thread conversations** — each Gmail thread maps to one qwen session
+- **Pluggable agent backend** — `"agent": "qwen"` or `"agent": "opencode"` in `config.json`.
+  Same mailbox, same threading, same replies; the daemon just shells out to whichever CLI
+  you configure.
+- **Persistent per-thread conversations** — each Gmail thread maps to one agent session
   (`sessions.json`). Reply in a thread → the agent remembers the conversation. New email →
   fresh session.
-- **Attachments** — downloaded and passed to qwen with `--attachment` (images work: the agent
-  can see them).
+- **Attachments** — downloaded and passed to the agent (`--attachment` for qwen, `--file`
+  for opencode; images work: the agent can see them).
 - **Strict sender allowlist** — only configured addresses can command the agent; everything
   else is ignored.
-- **Live action logging** — qwen runs with `--output-format stream-json`; every tool call and
-  text output streams to the log in real time (reasoning/thoughts are not logged).
+- **Live action logging** — both backends stream events (qwen `stream-json`, opencode
+  `run --format json`); every tool call and text output is logged in real time.
 - **Live progress updates** — optionally email the action stream into the thread as it
   happens (`progress_updates`: `off` | `tools` | `all`).
-- **Email approval gates** — with `approval_mode: "confirm"`, dangerous tools (Bash/Write/Edit
-  by default) pause and email you an approval request; reply YES/NO in the thread to allow or
-  block. No reply before `approval_timeout` → the call is blocked (fail-closed).
+- **Email approval gates** (qwen backend) — with `approval_mode: "confirm"`, dangerous tools
+  (Bash/Write/Edit by default) pause and email you an approval request; reply YES/NO in the
+  thread to allow or block. No reply before `approval_timeout` → the call is blocked
+  (fail-closed).
 - **Proper threading** — replies carry `In-Reply-To`/`References`/`threadId`, so chains stay
   coherent in any mail client.
 - **Retry-safe replies** — if sending a reply fails, the answer is cached and re-sent on later
   polls without re-running the agent; after repeated failures the message is labeled
   `QwenSendFailed` instead of silently dropping the reply.
 - **Service installers** — macOS launchd and Linux systemd via one script.
-- **Model-agnostic** — anything Qwen Code supports (Gemini free tier, OpenRouter, local
-  models, ...). The daemon just shells out to `qwen`.
+- **Model-agnostic** — anything either CLI supports (Gemini free tier, OpenRouter, local
+  models, ...). The daemon just shells out to the binary.
 
 ## Requirements
 
 - macOS or Linux (Windows: see [Other platforms](#other-platforms))
 - Python 3.9+
-- **Qwen Code CLI** installed and authenticated (`qwen` on `PATH`; run `qwen` once
-  interactively to configure auth and model)
+- **One agent CLI** installed and authenticated (`qwen` on `PATH` — run `qwen` once
+  interactively to configure auth and model; or `opencode` on `PATH` — see
+  [Agent backends](#agent-backends))
 - A Google account for the **daemon mailbox** (the address the agent sends from) and any
   Google Cloud project (free)
 
@@ -88,19 +94,49 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `allowed_senders` | `[]` **required** | Addresses allowed to command the agent. Empty → daemon refuses to start. This is the security gate. |
 | `from_address` | `null` | Optional explicit `From:` header. Leave `null` and Gmail uses the authenticated mailbox. |
 | `poll_seconds` | `10` | Poll interval. Even 5s is negligible against Gmail API quota (see below). |
+| `agent` | `"qwen"` | `"qwen"` \| `"opencode"` — which CLI backend runs the agent. See [Agent backends](#agent-backends). |
 | `agent_cwd` | `~/email-agent-workspace` | Working directory for agent runs. |
 | `permission_mode` | `bypass_permissions` | qwen permission mode for headless runs. See [Security](#security). |
 | `qwen_bin` | `qwen` | Path/name of the qwen binary (resolved via `PATH`). |
-| `qwen_timeout` | `900` | Seconds before a stuck agent run is killed (error is emailed back). |
+| `qwen_timeout` | `900` | Seconds before a stuck agent run is killed (error is emailed back). Also the default for `opencode_timeout`. |
 | `max_messages_per_pass` | `20` | Cap on messages processed per poll. |
 | `max_send_attempts` | `3` | Reply-send tries before a message is labeled `QwenSendFailed`. |
 | `model` | `null` | Optional qwen model override (`-m`). |
 | `qwen_args` | `[]` | Extra CLI args appended to every qwen invocation. |
+| `opencode_bin` | `opencode` | Path/name of the opencode binary (resolved via `PATH`). |
+| `opencode_model` | `null` | Optional model override in `provider/model` form (e.g. `anthropic/claude-sonnet-4-5`). |
+| `opencode_args` | `[]` | Extra CLI args appended to every `opencode run` invocation. |
+| `opencode_timeout` | `null` | Seconds before a stuck opencode run is killed. Defaults to `qwen_timeout`. |
+| `opencode_auto_approve` | `true` | Pass `--auto` to opencode: auto-approve permissions not explicitly denied. See [Security](#security). |
 | `log_file` | `null` | Optional additional log file (stderr is always logged). |
 | `progress_updates` | `"off"` | `"off"` \| `"tools"` \| `"all"` — email live run updates into the thread. |
-| `approval_mode` | `"off"` | `"off"` \| `"confirm"` — gate `approval_tools` on an email reply. |
+| `approval_mode` | `"off"` | `"off"` \| `"confirm"` — gate `approval_tools` on an email reply (qwen backend only). |
 | `approval_tools` | `["Bash", "Write", "Edit"]` | Tool names gated when `approval_mode` is `"confirm"`. |
 | `approval_timeout` | `600` | Seconds a gated tool call waits for a YES/NO reply before being blocked. Must be lower than `qwen_timeout`. |
+
+## Agent backends
+
+The daemon is backend-agnostic: `loop.py` resolves `agent` from `config.json` to a backend
+module in `agents/`, and `agents/dispatch.py` owns all the email machinery around it.
+
+| | qwen | opencode |
+|---|---|---|
+| CLI invocation | `qwen -p --output-format stream-json` | `opencode run --format json` |
+| Per-thread session | `--session-id` / `--resume` (UUID) | `--session ses_…` (created on first use) |
+| Attachments | `--attachment` | `--file` |
+| Model override | `model` (`-m`) | `opencode_model` (`--model provider/model`) |
+| Timeout | `qwen_timeout` | `opencode_timeout` (falls back to `qwen_timeout`) |
+| Permission handling | `permission_mode` + email approval gates | `opencode_auto_approve` (`--auto`) |
+| Email approval gates | yes (`approval_mode: "confirm"`) | no — use opencode's own [permissions](https://opencode.ai/docs/permissions/) config |
+
+**OpenCode setup**: install OpenCode and authenticate at least one provider
+(`opencode auth login` or `/connect` in the TUI). Then set `"agent": "opencode"` in
+`config.json`. Everything else — allowlist, threading, attachments, progress updates,
+service install — works identically. Each email thread gets its own opencode session;
+replies in a thread continue that session's conversation.
+
+The reply body is the agent's final answer text: text output produced *after* the last tool
+call (narration before a tool call is treated as process noise and dropped).
 
 ### 4. Authenticate
 
@@ -149,9 +185,10 @@ On Linux headless servers, user services survive logout if lingering is enabled:
 
 ## Models & rate limits
 
-- The daemon shells out to `qwen`; **model and auth are whatever your qwen install is
-  configured with**. Switch models via qwen's `/model` command or set `model` in
-  `config.json`.
+- The daemon shells out to your configured backend; **model and auth are whatever that CLI
+  install is configured with**. For qwen: switch models via `/model` or set `model` in
+  `config.json`. For opencode: `/models` in the TUI or `opencode auth login`, plus the
+  optional `opencode_model` override in `config.json`.
 - **AI quota**: only agent runs consume model requests — polling consumes *zero* AI quota.
   On free tiers this is the binding constraint (e.g. Gemini free tier has been measured at
   roughly ~20 requests/day for main Flash models and ~500/day for Flash-Lite-class models as
@@ -168,17 +205,18 @@ On Linux headless servers, user services survive logout if lingering is enabled:
 
 - **The allowlist is the only gate.** Anyone you list in `allowed_senders` can make your
   machine run an agent. List only yourself.
-- **Write isolation is a deliberate choice, made via `permission_mode`.** With the default
-  `bypass_permissions`, the agent can do anything your user account can — `agent_cwd` is a
-  convention, **not a sandbox** (the daemon logs a startup warning when this mode is active).
-  Options, in rough order of isolation:
+- **Write isolation is a deliberate choice.** With qwen's default `bypass_permissions` — or
+  opencode's default `opencode_auto_approve: true` (`--auto`) — the agent can do anything
+  your user account can; `agent_cwd` is a convention, **not a sandbox** (the daemon logs a
+  startup warning when either is active). Options, in rough order of isolation:
 
   | Option | Isolation | Cost |
   |---|---|---|
-  | `approval_mode: "confirm"` (with any permission mode) | human-in-the-loop for gated tools | each gated tool call waits for an email YES/NO; blocked on timeout |
-  | `bypass_permissions` (default) | none beyond the user account | none; fully capable agent |
-  | `permission_mode: "accept_edits"` | auto-approves file edits, still asks for shell/etc. | in `-p` mode nothing can answer prompts, so tool-using tasks will stall/fail |
-  | Daemon on a dedicated machine / VM / remote host | full OS boundary | the agent runs *there*, not on your main machine; point `qwen_bin`/`agent_cwd` at it |
+  | `approval_mode: "confirm"` (qwen backend) | human-in-the-loop for gated tools | each gated tool call waits for an email YES/NO; blocked on timeout |
+  | opencode `permissions` config | human-in-the-loop via opencode's own rules | headless runs can't answer prompts, so gated tools fail unless auto-approved |
+  | `bypass_permissions` / `--auto` (defaults) | none beyond the user account | none; fully capable agent |
+  | `permission_mode: "accept_edits"` (qwen) | auto-approves file edits, still asks for shell/etc. | in `-p` mode nothing can answer prompts, so tool-using tasks will stall/fail |
+  | Daemon on a dedicated machine / VM / remote host | full OS boundary | the agent runs *there*, not on your main machine; point `qwen_bin`/`opencode_bin`/`agent_cwd` at it |
   | Container (Docker) around the whole daemon+agent setup | filesystem/process boundary | most setup work; mount only the workspace you want the agent to see |
 
   The daemon itself is tiny — for the last two options, install it where you want the agent
@@ -222,7 +260,9 @@ email-agent/
 │   ├── sessions.py    #   thread→session persistence (atomic writes)
 │   └── pending.py     #   generated-but-undelivered replies (retry store)
 ├── agents/            # agent-facing layer — one module per capability
-│   ├── qwen.py        #   prompt building, headless qwen runs, message handling
+│   ├── dispatch.py    #   backend-agnostic message handling (allowlist, sessions, replies)
+│   ├── qwen.py        #   qwen backend: headless qwen runs
+│   ├── opencode.py    #   opencode backend: headless opencode run invocations
 │   ├── approval_gate.py  # PreToolUse hook: writes a request, waits for a decision
 │   └── approvals.py   #   bridges approval requests/decisions to the email thread
 ├── tests/
@@ -237,7 +277,9 @@ email-agent/
 
 New features (file access, notes, media, …) are new modules in `agents/`:
 they import `core` for parsing/sessions/sending and get routing from
-`loop.py`. They never touch Gmail internals or another agent's code.
+`loop.py`. New agent CLIs are new backend modules in `agents/` exposing
+`new_session_id()` + `run_agent()` (see `agents/dispatch.py`). Backend modules
+never touch Gmail internals or another backend's code.
 
 Runtime artifacts (all gitignored): `credentials.json`, `token.json`, `config.json`,
 `sessions.json` (thread→session map), `send_pending.json` (undelivered replies awaiting

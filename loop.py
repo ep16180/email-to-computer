@@ -14,13 +14,15 @@ import os
 import sys
 import time
 
-from agents import qwen
+from agents import dispatch, opencode, qwen
 from core import config, gmail, sessions
 
 log = logging.getLogger("email-agent")
 
+BACKENDS = {"qwen": qwen, "opencode": opencode}
 
-def poll_once(svc, labels, thread_sessions):
+
+def poll_once(svc, labels, thread_sessions, backend):
     refs = gmail.fetch_unprocessed(svc)
     if not refs:
         log.debug("no unprocessed messages")
@@ -28,7 +30,7 @@ def poll_once(svc, labels, thread_sessions):
     log.info("found %d unprocessed message(s)", len(refs))
     for ref in refs:
         try:
-            qwen.handle_message(svc, ref, labels, thread_sessions)
+            dispatch.handle_message(svc, ref, labels, thread_sessions, backend)
         except Exception:
             log.exception("unhandled error processing message %s", ref.get("id"))
 
@@ -51,18 +53,33 @@ def main():
             "Copy config.example.json to config.json and list the addresses "
             "allowed to command the agent (this is the security gate)."
         )
+    backend = BACKENDS.get(config.AGENT)
+    if backend is None:
+        raise SystemExit(
+            f"config.json: unknown agent {config.AGENT!r} — "
+            f"expected one of {sorted(BACKENDS)}"
+        )
     thread_sessions = sessions.load_sessions()
     svc = gmail.make_service()
     labels = gmail.ensure_labels(svc)
-    log.info("email agent started: from=%s allowlist=%s cwd=%s poll=%ss",
-             config.FROM_ADDRESS or "(authenticated user)",
+    log.info("email agent started: agent=%s from=%s allowlist=%s cwd=%s poll=%ss",
+             backend.name, config.FROM_ADDRESS or "(authenticated user)",
              sorted(config.ALLOWED_SENDERS), config.AGENT_CWD, config.POLL_SECONDS)
-    if config.PERMISSION_MODE == "bypass_permissions":
+    if backend.name == "qwen" and config.PERMISSION_MODE == "bypass_permissions":
         log.warning("permission_mode=bypass_permissions: the agent can read and write "
                     "anything this user account can; agent_cwd (%s) is a convention, "
                     "not a sandbox — see README 'Security' for isolation options",
                     config.AGENT_CWD)
+    if backend.name == "opencode" and opencode.OPENCODE_AUTO_APPROVE:
+        log.warning("opencode_auto_approve=true: runs with --auto, so the agent can "
+                    "read and write anything this user account can; agent_cwd (%s) is "
+                    "a convention, not a sandbox — see README 'Security'",
+                    config.AGENT_CWD)
     if config.APPROVAL_MODE == "confirm":
+        if not backend.supports_approvals:
+            log.warning("approval_mode=confirm has no effect with the %s backend — "
+                        "email approval gates only work with qwen (use qwen, or "
+                        "opencode's own permission config)", backend.name)
         if config.APPROVAL_TIMEOUT >= config.QWEN_TIMEOUT:
             log.warning("approval_timeout (%ss) >= qwen_timeout (%ss): a waiting "
                         "approval can be killed mid-wait — raise qwen_timeout",

@@ -22,10 +22,16 @@ DEFAULTS = {
     "allowed_senders": [],       # required: addresses allowed to command the agent
     "from_address": None,        # optional; Gmail fills the authenticated sender if unset
     "poll_seconds": 10,
+    "agent": "qwen",             # qwen | opencode — which CLI backend runs the agent
     "agent_cwd": "~/email-agent-workspace",
     "permission_mode": "bypass_permissions",
     "qwen_bin": "qwen",
     "qwen_timeout": 900,
+    "opencode_bin": "opencode",
+    "opencode_model": None,      # optional provider/model override (e.g. anthropic/claude-sonnet-4-5)
+    "opencode_args": [],         # extra CLI args appended to every opencode run
+    "opencode_timeout": None,    # agent-run timeout; defaults to qwen_timeout
+    "opencode_auto_approve": True,  # pass --auto: auto-approve permissions not explicitly denied
     "max_messages_per_pass": 20,
     "max_send_attempts": 3,      # reply-send tries before the message is labeled failed
     "model": None,               # optional qwen -m override
@@ -59,6 +65,7 @@ def load_config():
 CFG = load_config()
 ALLOWED_SENDERS = {str(s).lower() for s in CFG["allowed_senders"] if "@" in str(s)}
 FROM_ADDRESS = CFG.get("from_address")
+AGENT = str(CFG["agent"]).lower()
 POLL_SECONDS = int(CFG["poll_seconds"])
 AGENT_CWD = os.path.expanduser(str(CFG["agent_cwd"]))
 PERMISSION_MODE = str(CFG["permission_mode"])
@@ -69,3 +76,5 @@ PROGRESS_UPDATES = str(CFG["progress_updates"]).lower()
 APPROVAL_MODE = str(CFG["approval_mode"]).lower()
 APPROVAL_TOOLS = [str(t) for t in CFG["approval_tools"]]
 APPROVAL_TIMEOUT = int(CFG["approval_timeout"])
+OPENCODE_TIMEOUT = int(CFG["opencode_timeout"] or CFG["qwen_timeout"])
+OPENCODE_AUTO_APPROVE = bool(CFG["opencode_auto_approve"])

@@ -18,8 +18,15 @@ if [ ! -f credentials.json ]; then
   echo "==> NOTE: credentials.json missing. Download the OAuth client (Desktop app)"
   echo "    from Google Cloud Console and save it in this directory (README step 1)."
 fi
-if ! command -v qwen >/dev/null 2>&1; then
-  echo "==> WARNING: 'qwen' not found on PATH. Install Qwen Code and sign in first."
+AGENT="${AGENT:-qwen}"
+if [ "$AGENT" = "opencode" ]; then
+  if ! command -v opencode >/dev/null 2>&1; then
+    echo "==> WARNING: 'opencode' not found on PATH. Install OpenCode and sign in first."
+  fi
+else
+  if ! command -v qwen >/dev/null 2>&1; then
+    echo "==> WARNING: 'qwen' not found on PATH. Install Qwen Code and sign in first."
+  fi
 fi
 
 echo
