@@ -332,7 +332,8 @@ with tempfile.TemporaryDirectory() as td:
         def new_session_id():
             return opencode.new_session_id()
         @staticmethod
-        def run_agent(prompt, session_id, resume, attachments=(), on_event=None):
+        def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
+                      title=None):
             agent_calls.append(("opencode", session_id, resume))
             return "OPENCODE ANSWER"
 
@@ -471,6 +472,11 @@ check("attachment passed as --file", "--file" in args
       and args[args.index("--file") + 1] == "/tmp/a.txt", str(args))
 check("--auto matches config flag", ("--auto" in args) == opencode.OPENCODE_AUTO_APPROVE,
       str(args))
+check("default title", args[args.index("--title") + 1] == "email-agent", str(args))
+t_args = opencode.build_args("ses_y", title="email: oc   Test\n1")
+check("title from dispatch", t_args[t_args.index("--title") + 1] == "email: oc Test 1",
+      str(t_args))
+check("title bounded", len(opencode.session_title("x" * 500)) == 80)
 
 fake_oc = Path(fake_dir) / "fake-opencode"
 fake_oc.write_text("""#!/usr/bin/env python3

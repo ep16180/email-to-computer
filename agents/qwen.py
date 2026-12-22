@@ -37,7 +37,9 @@ def new_session_id():
     return str(uuid.uuid4())
 
 
-def run_agent(prompt, session_id, resume, attachments=(), on_event=None):
+def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
+              title=None):
+    # title: qwen has no session-naming flag; accepted for interface parity
     return run_qwen(prompt, session_id, resume, attachments=attachments,
                     on_event=on_event)
 

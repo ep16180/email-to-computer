@@ -10,7 +10,9 @@ A backend module exposes:
     timeout            int            — agent-run watchdog budget (seconds)
     supports_approvals bool           — True if the email approval gate applies
     new_session_id()   str            — fresh session identifier for the backend
-    run_agent(prompt, session_id, resume, attachments=(), on_event=None) -> str
+    run_agent(prompt, session_id, resume, attachments=(), on_event=None, title=None) -> str
+        title: suggested session title (the email subject), for backends whose
+        CLI supports naming sessions; may be ignored
 """
 import base64
 import logging
@@ -142,7 +144,8 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
         manager.start()
     try:
         summary = backend.run_agent(prompt, session_id, resume, attachments=att_paths,
-                                    on_event=on_event)
+                                    on_event=on_event,
+                                    title=f"email: {' '.join(subject.split())}")
     except subprocess.TimeoutExpired:
         summary = f"[agent error] {backend.name} timed out after {backend.timeout}s"
     except Exception as exc:

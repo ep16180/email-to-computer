@@ -35,16 +35,21 @@ def new_session_id():
     return "ses_" + secrets.token_hex(11)
 
 
-def run_agent(prompt, session_id, resume, attachments=(), on_event=None):
+def run_agent(prompt, session_id, resume, attachments=(), on_event=None, title=None):
     return _run_opencode(prompt, session_id, resume, attachments=attachments,
-                         on_event=on_event)
+                         on_event=on_event, title=title)
 
 
 # ---------- opencode subprocess ----------
 
-def build_args(session_id, attachments=()):
+def session_title(title):
+    # one line, bounded — the session list stays scannable
+    return (" ".join(str(title or "").split()) or "email-agent")[:80]
+
+
+def build_args(session_id, attachments=(), title=None):
     base = [OPENCODE_BIN, "run", "--format", "json",
-            "--session", session_id, "--title", "email-agent"]
+            "--session", session_id, "--title", session_title(title)]
     if OPENCODE_AUTO_APPROVE:
         base.append("--auto")
     if CFG.get("opencode_model"):
@@ -126,8 +131,9 @@ def _emit(on_event, kind, payload):
         log.exception("progress callback failed")
 
 
-def _run_opencode(prompt, session_id, resume, attachments=(), on_event=None):
-    args = build_args(session_id, attachments) + [prompt]
+def _run_opencode(prompt, session_id, resume, attachments=(), on_event=None,
+                  title=None):
+    args = build_args(session_id, attachments, title=title) + [prompt]
     try:
         proc = subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -139,7 +145,8 @@ def _run_opencode(prompt, session_id, resume, attachments=(), on_event=None):
             log.warning("opencode session %s failed; starting fresh session",
                         session_id)
             return _run_opencode(prompt, new_session_id(), resume=False,
-                                 attachments=attachments, on_event=on_event)
+                                 attachments=attachments, on_event=on_event,
+                                 title=title)
         raise RuntimeError("opencode produced no answer (see agent.log)")
     except subprocess.TimeoutExpired:
         raise
