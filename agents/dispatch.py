@@ -23,6 +23,12 @@ A backend module exposes:
     Optional session-management API (opencode only):
     list_sessions(limit) -> [{id, title, updated, directory}]
     delete_session(session_id) -> None   (raises on failure)
+    list_agents() -> [{id, name, description, mode, hidden}]
+    list_models() -> ["provider/model", ...]
+    default_model     str | None         — configured default model (optional)
+    Per-thread overrides: the thread_sessions entry may carry "agent" and
+    "model" fields; dispatch passes them as agent=/model= keyword arguments
+    (backends without them accept and ignore the keyword).
 
 Event kinds passed to on_event: "text" (str), "tool" ({name, input}),
 "tool_result" ({name, output, exit, status}), "step" ({tokens, cost, reason}),
@@ -228,12 +234,18 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
             msg_id=msg_id)
         manager.start()
     session_out = {}
+    pref_info = sessions.session_info(thread_sessions.get(thread_id))
+    run_kwargs = {}
+    if pref_info.get("agent"):
+        run_kwargs["agent"] = pref_info["agent"]
+    if pref_info.get("model"):
+        run_kwargs["model"] = pref_info["model"]
     try:
         summary = backend.run_agent(prompt, session_id, resume, attachments=att_paths,
                                     on_event=on_event,
                                     title=f"email: {' '.join(subject.split())}",
                                     stop_event=state.stop_requested,
-                                    session_out=session_out)
+                                    session_out=session_out, **run_kwargs)
         status = "done"
     except subprocess.TimeoutExpired:
         summary = f"[agent error] {backend.name} timed out after {backend.timeout}s"

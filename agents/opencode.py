@@ -4,7 +4,8 @@ Talks to the opencode CLI as a subprocess (v2 `run --format json` event
 stream) and is driven by agents/dispatch.py as a backend. Per-thread
 conversations map to opencode sessions: each email thread gets one
 `ses_...` session id, passed via --session (created on first use, continued
-afterwards).
+afterwards). Agent and model overrides selected per thread are passed via
+--agent / --model.
 """
 import json
 import logging
@@ -28,6 +29,7 @@ _tool_input_summary = parse.summarize_tool_input
 name = "opencode"
 timeout = OPENCODE_TIMEOUT
 supports_approvals = False  # email approval gates are qwen-hook based
+default_model = CFG.get("opencode_model")
 
 
 def new_session_id():
@@ -37,10 +39,10 @@ def new_session_id():
 
 
 def run_agent(prompt, session_id, resume, attachments=(), on_event=None, title=None,
-              stop_event=None, session_out=None):
+              stop_event=None, session_out=None, agent=None, model=None):
     return _run_opencode(prompt, session_id, resume, attachments=attachments,
                          on_event=on_event, title=title, stop_event=stop_event,
-                         session_out=session_out)
+                         session_out=session_out, agent=agent, model=model)
 
 
 # ---------- opencode subprocess ----------
@@ -89,6 +91,62 @@ def list_sessions(limit=50):
 
 
 _SESSION_ID_RE = re.compile(r"ses_[A-Za-z0-9_-]{1,128}")
+_AGENT_ID_RE = re.compile(r"[A-Za-z0-9_./-]{1,120}")
+_MODEL_RE = re.compile(r"[A-Za-z0-9_./#-]{1,200}")
+
+
+def list_agents():
+    """List opencode's agents via `opencode debug agents` (JSON).
+
+    Returns [{id, name, description, mode, hidden}]; includes subagents and
+    hidden maintenance agents — callers decide what to show/allow. Raises
+    RuntimeError on CLI failure.
+    """
+    proc = subprocess.run([OPENCODE_BIN, "debug", "agents"],
+                          capture_output=True, text=True, timeout=30,
+                          cwd=AGENT_CWD)
+    if proc.returncode != 0:
+        raise RuntimeError("opencode debug agents failed: "
+                           f"{(proc.stderr or proc.stdout).strip()[:200]}")
+    try:
+        data = json.loads(proc.stdout or "[]")
+    except ValueError:
+        raise RuntimeError("opencode debug agents: unparseable output "
+                           f"{proc.stdout.strip()[:200]!r}")
+    out = []
+    for a in data if isinstance(data, list) else []:
+        if not isinstance(a, dict):
+            continue
+        aid = str(a.get("id") or "")
+        if not aid or not _AGENT_ID_RE.fullmatch(aid):
+            continue
+        out.append({"id": aid,
+                    "name": " ".join(str(a.get("name") or aid).split())[:80],
+                    "description": " ".join(str(a.get("description") or "").split())[:160],
+                    "mode": str(a.get("mode") or "primary").lower(),
+                    "hidden": bool(a.get("hidden"))})
+    return out
+
+
+def list_models():
+    """List models exposed by `opencode models` (one provider/model per line).
+
+    Returns a de-duplicated list in CLI order; raises on CLI failure.
+    """
+    proc = subprocess.run([OPENCODE_BIN, "models"],
+                          capture_output=True, text=True, timeout=30,
+                          cwd=AGENT_CWD)
+    if proc.returncode != 0:
+        raise RuntimeError("opencode models failed: "
+                           f"{(proc.stderr or proc.stdout).strip()[:200]}")
+    out, seen = [], set()
+    for line in (proc.stdout or "").splitlines():
+        model = line.strip()
+        if not model or not _MODEL_RE.fullmatch(model) or model in seen:
+            continue
+        seen.add(model)
+        out.append(model)
+    return out
 
 
 def delete_session(session_id):
@@ -108,13 +166,16 @@ def delete_session(session_id):
         raise RuntimeError(f"opencode session delete failed: {detail}")
 
 
-def build_args(session_id, attachments=(), title=None):
+def build_args(session_id, attachments=(), title=None, agent=None, model=None):
     base = [OPENCODE_BIN, "run", "--format", "json",
             "--session", session_id, "--title", session_title(title)]
     if OPENCODE_AUTO_APPROVE:
         base.append("--auto")
-    if CFG.get("opencode_model"):
-        base += ["--model", str(CFG["opencode_model"])]
+    effective_model = model or CFG.get("opencode_model")
+    if effective_model:
+        base += ["--model", str(effective_model)]
+    if agent:
+        base += ["--agent", str(agent)]
     base += [str(a) for a in CFG.get("opencode_args") or []]
     for path in attachments:
         base += ["--file", str(path)]
@@ -250,10 +311,12 @@ def _emit(on_event, kind, payload):
 
 
 def _run_opencode(prompt, session_id, resume, attachments=(), on_event=None,
-                  title=None, stop_event=None, session_out=None):
+                  title=None, stop_event=None, session_out=None, agent=None,
+                  model=None):
     if session_out is not None:
         session_out["session_id"] = session_id  # refreshed on every retry
-    args = build_args(session_id, attachments, title=title) + [prompt]
+    args = build_args(session_id, attachments, title=title, agent=agent,
+                      model=model) + [prompt]
     proc = subprocess.Popen(
         args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, cwd=AGENT_CWD)
@@ -267,5 +330,5 @@ def _run_opencode(prompt, session_id, resume, attachments=(), on_event=None,
         return _run_opencode(prompt, new_session_id(), resume=False,
                              attachments=attachments, on_event=on_event,
                              title=title, stop_event=stop_event,
-                             session_out=session_out)
+                             session_out=session_out, agent=agent, model=model)
     raise RuntimeError("opencode produced no answer (see agent.log)")

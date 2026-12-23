@@ -1,5 +1,5 @@
 """Reply commands: /status /sessions /open <n> /tail [n] /stop /opencode
-/resume <n|id> /delete <n|id> /new /help.
+/resume <n|id> /delete <n|id> /agents [n] /models [n] /new /help.
 
 Commands are answered locally by the daemon — no agent run, no quota. They
 are handled by the main poll loop, so while a run is executing a command
@@ -109,6 +109,9 @@ LISTING_TTL = 900      # seconds a /opencode snapshot stays valid for /resume <n
 # thread_id -> (rows, ts): binds /resume <n> to the listing the user actually
 # saw, so a reorder between the two commands cannot attach the wrong session
 _listing_cache = {}
+# same snapshot binding for /agents and /models number switches
+_agent_listing_cache = {}
+_model_listing_cache = {}
 
 
 def _attached_ids(ctx):
@@ -222,6 +225,151 @@ def _resume(ctx, args):
         # this prompt (only when the email has no explicit request of its own)
         ctx.implicit_request = SUMMARIZE_PROMPT
     return result
+
+
+def _split_agents(rows):
+    """Visible agents split into switchable primary modes and subagents."""
+    primary = [a for a in rows if not a.get("hidden")
+               and a.get("mode") in ("primary", "all")]
+    subagents = [a for a in rows if not a.get("hidden")
+                 and a.get("mode") not in ("primary", "all")]
+    return primary, subagents
+
+
+def _pref_entry(ctx):
+    """sessions.json entry for this thread, creating a fresh session id if absent."""
+    entry = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
+    if not entry.get("session_id"):
+        fresh = (ctx.backend.new_session_id() if ctx.backend is not None
+                 else "ses_" + uuid.uuid4().hex[:22])
+        entry["session_id"] = fresh
+        entry["title"] = ctx.subject
+        entry["status"] = "new"
+        entry["updated"] = time.time()
+    return entry
+
+
+def _agents(ctx, args):
+    """/agents — list available agents; /agents <n|default> switches this thread."""
+    lister = getattr(ctx.backend, "list_agents", None) if ctx.backend else None
+    if lister is None:
+        backend = ctx.backend.name if ctx.backend else "?"
+        return tui.render_plain_notice(
+            f"/agents needs the opencode backend (current: {backend})")
+    if len(args) > 1 or (args and args[0].startswith("-")):
+        return tui.render_plain_notice(
+            "usage: /agents [n|default]  (n from the /agents listing)")
+    if not args:
+        try:
+            rows = lister()
+        except Exception as exc:
+            return tui.render_plain_notice(f"could not list agents: {exc}")
+        primary, subagents = _split_agents(rows)
+        _agent_listing_cache[ctx.thread_id] = (primary, time.time())
+        entry = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
+        return tui.render_agents(primary, subagents, current=entry.get("agent"))
+    arg = args[0]
+    if arg == "default":
+        existing = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
+        if ctx.thread_id not in ctx.thread_sessions or not existing.get("agent"):
+            return tui.render_agent_selected(None, reset=True)
+        existing.pop("agent", None)
+        existing["updated"] = time.time()
+        return _commit_attach(
+            ctx, existing, lambda: tui.render_agent_selected(None, reset=True),
+            f"thread {ctx.thread_id} agent override cleared")
+    try:
+        rows = lister()
+    except Exception as exc:
+        return tui.render_plain_notice(f"could not list agents: {exc}")
+    primary, _ = _split_agents(rows)
+    by_id = {a["id"]: a for a in primary}
+    try:
+        n = int(arg)
+    except ValueError:
+        return tui.render_plain_notice(
+            f"unknown target {arg!r} — use a number from /agents or 'default'")
+    snap = _agent_listing_cache.get(ctx.thread_id)
+    source = primary
+    if snap and time.time() - snap[1] <= LISTING_TTL and n <= len(snap[0]):
+        source = snap[0]
+    if n < 1 or n > len(source):
+        return tui.render_plain_notice(
+            f"no agent #{n} (there are {len(source)}) — run /agents")
+    target = source[n - 1]
+    if target["id"] not in by_id:
+        _agent_listing_cache.pop(ctx.thread_id, None)
+        return tui.render_plain_notice(
+            "that agent is no longer available — run /agents and retry")
+    entry = _pref_entry(ctx)
+    entry["agent"] = target["id"]
+    entry["updated"] = time.time()
+    return _commit_attach(
+        ctx, entry, lambda: tui.render_agent_selected(target),
+        f"thread {ctx.thread_id} agent set: {target['id']}")
+
+
+def _models(ctx, args):
+    """/models — list available models; /models <n|default> switches this thread."""
+    lister = getattr(ctx.backend, "list_models", None) if ctx.backend else None
+    if lister is None:
+        backend = ctx.backend.name if ctx.backend else "?"
+        return tui.render_plain_notice(
+            f"/models needs the opencode backend (current: {backend})")
+    if len(args) > 1 or (args and args[0].startswith("-")):
+        return tui.render_plain_notice(
+            "usage: /models [n|default]  (n from the /models listing)")
+    if not args:
+        try:
+            rows = lister()
+        except Exception as exc:
+            return tui.render_plain_notice(f"could not list models: {exc}")
+        _model_listing_cache[ctx.thread_id] = (rows, time.time())
+        entry = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
+        override = entry.get("model")
+        default = getattr(ctx.backend, "default_model", None)
+        return tui.render_models(rows, current=override or default,
+                                 is_override=bool(override))
+    arg = args[0]
+    default = getattr(ctx.backend, "default_model", None)
+    if arg == "default":
+        existing = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
+        if ctx.thread_id not in ctx.thread_sessions or not existing.get("model"):
+            return tui.render_model_selected(None, reset=True, default=default)
+        existing.pop("model", None)
+        existing["updated"] = time.time()
+        return _commit_attach(
+            ctx, existing,
+            lambda: tui.render_model_selected(None, reset=True, default=default),
+            f"thread {ctx.thread_id} model override cleared")
+    try:
+        rows = lister()
+    except Exception as exc:
+        return tui.render_plain_notice(f"could not list models: {exc}")
+    known = set(rows)
+    try:
+        n = int(arg)
+    except ValueError:
+        return tui.render_plain_notice(
+            f"unknown target {arg!r} — use a number from /models or 'default'")
+    snap = _model_listing_cache.get(ctx.thread_id)
+    source = rows
+    if snap and time.time() - snap[1] <= LISTING_TTL and n <= len(snap[0]):
+        source = snap[0]
+    if n < 1 or n > len(source):
+        return tui.render_plain_notice(
+            f"no model #{n} (there are {len(source)}) — run /models")
+    target = source[n - 1]
+    if target not in known:
+        _model_listing_cache.pop(ctx.thread_id, None)
+        return tui.render_plain_notice(
+            "that model is no longer available — run /models and retry")
+    entry = _pref_entry(ctx)
+    entry["model"] = target
+    entry["updated"] = time.time()
+    return _commit_attach(
+        ctx, entry, lambda: tui.render_model_selected(target),
+        f"thread {ctx.thread_id} model set: {target}")
 
 
 def _delete(ctx, args):
@@ -343,7 +491,8 @@ def _commit_attach(ctx, entry, render_fn, log_msg):
 _COMMANDS = {"status": _status, "sessions": _sessions, "open": _open,
              "tail": _tail, "stop": _stop, "help": _help,
              "opencode": _opencode, "oc": _opencode,
-             "resume": _resume, "delete": _delete, "new": _new}
+             "resume": _resume, "delete": _delete, "new": _new,
+             "agents": _agents, "models": _models}
 
 
 def respond(cmd, args, ctx):

@@ -404,6 +404,8 @@ def render_help(unknown=None):
         "/resume <n|id> [-s]  attach to an existing session (-s: auto-summarize)",
         "/delete <n|id>    delete an opencode session (and its child sessions)",
         "/new              detach this thread; next email starts a fresh session",
+        "/agents [n]       list available agents; n switches this thread's agent",
+        "/models [n]       list available models; n switches this thread's model",
         "/help             this help",
         "",
         "Chain: command lines first, your request below — e.g.",
@@ -475,6 +477,86 @@ def render_resume(target, note=None):
     return _plain_block("resume", lines), _page(
         _header(None, "session attached"),
         [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())
+
+
+def render_agents(primary, subagents, current=None):
+    """primary: switchable agents [{id,name,description,mode,hidden}];
+    subagents: non-selectable visible subagents; current: agent id or None."""
+    lines = ["available agent modes (switch with /agents <n>):"]
+    if not primary:
+        lines.append("  (none listed)")
+    for n, a in enumerate(primary, 1):
+        mark = "  <- current" if current and a["id"] == current else ""
+        lines.append(f"{n:>2}. {a['id']} — {a.get('name') or a['id']}{mark}")
+        if a.get("description"):
+            lines.append(f"    {_trunc(a['description'], 68)}")
+    lines.append("")
+    lines.append(f"current: {current or '(opencode default)'}")
+    if subagents:
+        lines.append("")
+        lines.append("subagents (run by an agent via its subagent tool — not selectable modes):")
+        for a in subagents:
+            desc = (f" — {_trunc(a['description'], 62)}"
+                    if a.get("description") else "")
+            lines.append(f"  {a['id']}{desc}")
+    lines.append("")
+    lines.append("switch:  /agents <n>")
+    lines.append("reset:   /agents default")
+    return _plain_block("agents", lines), _page(
+        _header(None, "agents"), [(_pre("\n".join(lines), BODY_FG), BORDER)],
+        _footer())
+
+
+def render_agent_selected(target, reset=False, default=None):
+    if reset:
+        lines = ["agent override cleared for this thread.",
+                 f"the next email uses the default agent ({default or 'opencode default'})."]
+        title = "agent reset"
+    else:
+        lines = [
+            f"agent for this thread: {target['id']}",
+            f"name:        {target.get('name') or target['id']}",
+            f"description: {target.get('description') or '(none)'}",
+            "",
+            "the next email in this thread runs with this agent.",
+            "reset with /agents default.",
+        ]
+        title = "agent selected"
+    return _plain_block("agent", lines), _page(
+        _header(None, title), [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())
+
+
+def render_models(models, current=None, is_override=False):
+    lines = []
+    if not models:
+        lines.append("(no models listed)")
+    for n, m in enumerate(models, 1):
+        mark = "  <- current" if current and m == current else ""
+        lines.append(f"{n:>3}. {m}{mark}")
+    lines.append("")
+    if current:
+        lines.append(f"current: {current}" + ("" if is_override else " (default)"))
+    else:
+        lines.append("current: (opencode default)")
+    lines.append("switch:  /models <n>")
+    lines.append("reset:   /models default")
+    return _plain_block("models", lines), _page(
+        _header(None, f"{len(models)} model(s)"),
+        [(_pre("\n".join(lines), BODY_FG), BORDER)], _footer())
+
+
+def render_model_selected(model, reset=False, default=None):
+    if reset:
+        lines = ["model override cleared for this thread.",
+                 f"the next email uses the default model ({default or 'opencode default'})."]
+        title = "model reset"
+    else:
+        lines = [f"model for this thread: {model}", "",
+                 "the next email in this thread runs with this model.",
+                 "reset with /models default."]
+        title = "model selected"
+    return _plain_block("model", lines), _page(
+        _header(None, title), [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())
 
 
 def render_delete(target, detached=0):

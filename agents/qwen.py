@@ -38,8 +38,10 @@ def new_session_id():
 
 
 def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
-              title=None, stop_event=None, session_out=None):
+              title=None, stop_event=None, session_out=None, agent=None,
+              model=None):
     # title: qwen has no session-naming flag; accepted for interface parity.
+    # agent/model: opencode session-mode overrides; qwen ignores them.
     # stop_event: qwen runs are not interruptible mid-stream here — during an
     # approval wait, /stop (or NO) blocks the tool call via the approval gate.
     if session_out is not None:

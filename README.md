@@ -214,6 +214,8 @@ URL-scheme change.
 | `/resume <n\|id> [-s]` | attach this thread to an existing opencode session; `-s` auto-summarizes it right after (confirmation + summary replies) |
 | `/delete <n\|id>` | permanently delete an opencode session (and its child sessions); Gmail threads attached to it are detached |
 | `/new` | detach this thread; next email starts a fresh session |
+| `/agents [n]` | list available agents (switchable primary modes + subagents); `/agents n` switches this thread's agent, `/agents default` resets |
+| `/models [n]` | list all available models; `/models n` switches this thread's model, `/models default` resets |
 | `/help` | the command list |
 
 Commands are answered locally — no agent run, no quota. The daemon processes one message at
@@ -262,6 +264,18 @@ cannot delete the wrong session. `/new` detaches back to a fresh session. Resume
 the email workspace as working directory; the session's original project directory on disk
 is unchanged. Resume/delete ids are validated against the live listing (an unknown id is
 rejected — `--session` would silently create it). Requires the opencode backend.
+
+**Agent and model switching.** `/agents` lists the opencode server's available agents:
+switchable primary modes (numbered — e.g. `build`, `plan`) with descriptions and the current
+selection, plus visible subagents (informational — subagents run inside an agent, not as a
+primary mode). `/models` lists every model from `opencode models` (numbered, current
+marked). `/agents <n>` and `/models <n>` switch **this Gmail thread** to the nth item of the
+list the user last saw (the same snapshot binding as `/resume`, re-validated against the
+live listing); `/agents default` / `/models default` clear the override. Selections are
+stored in the thread's `sessions.json` entry and passed to each run as `--agent` /
+`--model` (the model override also beats `opencode_model` in config). They survive `/new`
+and `/resume` in the same thread and are dropped when the thread mapping is deleted. Both
+commands list only with the opencode backend.
 
 Run state (`/status`, `/tail`, digests) is in-memory: rebuilt per run, lost on daemon
 restart — the mailbox stays the source of truth.

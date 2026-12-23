@@ -2616,5 +2616,336 @@ core_gmail.send_reply = orig_send_del
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog_del, orig_ap_del
 cmd_mod._listing_cache.clear()
 
+# ---------- /agents and /models commands ----------
+print("[agents and models commands]")
+
+with tempfile.TemporaryDirectory() as tdM:
+    fake_meta = Path(tdM) / "fake-opencode-meta"
+    fake_meta.write_text("""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args == ["debug", "agents"]:
+    print(json.dumps([
+        {"id": "build", "name": "Build", "description": "Default agent",
+         "mode": "primary", "hidden": False},
+        {"id": "plan", "name": "Plan", "description": "Read-only planner",
+         "mode": "primary", "hidden": False},
+        {"id": "explore", "name": "Explore", "description": "Search agent",
+         "mode": "subagent", "hidden": False},
+        {"id": "title", "name": "Title", "description": "Hidden",
+         "mode": "primary", "hidden": True},
+        {"id": "bad id", "name": "Bad", "mode": "primary"},
+    ]))
+    sys.exit(0)
+if args == ["models"]:
+    print("vendor/model-a")
+    print("vendor/model-b")
+    print("vendor/model-a")
+    print("")
+    print("# comment")
+    print("bad line")
+    print("vendor/model-c#high")
+    sys.exit(0)
+print("unexpected args", args, file=sys.stderr)
+sys.exit(2)
+""")
+    fake_meta.chmod(0o755)
+    fake_meta_fail = Path(tdM) / "fake-opencode-meta-fail"
+    fake_meta_fail.write_text("#!/usr/bin/env python3\nimport sys\n"
+                              "print('meta boom', file=sys.stderr)\nsys.exit(1)\n")
+    fake_meta_fail.chmod(0o755)
+    orig_bin_m, orig_cwd_m = opencode.OPENCODE_BIN, opencode.AGENT_CWD
+    opencode.OPENCODE_BIN, opencode.AGENT_CWD = str(fake_meta), tdM
+    try:
+        ags = opencode.list_agents()
+        check("list_agents parses + filters ids",
+              [a["id"] for a in ags] == ["build", "plan", "explore", "title"],
+              str([a["id"] for a in ags]))
+        check("list_agents mode/hidden fields",
+              ags[1]["mode"] == "primary" and ags[2]["mode"] == "subagent"
+              and ags[3]["hidden"] is True and ags[0]["description"] == "Default agent")
+        mods = opencode.list_models()
+        check("list_models parses/dedupes/filters",
+              mods == ["vendor/model-a", "vendor/model-b", "vendor/model-c#high"],
+              str(mods))
+        opencode.OPENCODE_BIN = str(fake_meta_fail)
+        for fn, label in ((opencode.list_agents, "agents"),
+                          (opencode.list_models, "models")):
+            try:
+                fn()
+                check(f"list_{label} cli failure raises", False)
+            except RuntimeError as exc:
+                check(f"list_{label} cli failure raises", "meta boom" in str(exc))
+    finally:
+        opencode.OPENCODE_BIN, opencode.AGENT_CWD = orig_bin_m, orig_cwd_m
+    a_over = opencode.build_args("ses_x", agent="plan", model="vendor/model-a")
+    check("build_args passes --agent + --model",
+          a_over[a_over.index("--agent") + 1] == "plan"
+          and a_over[a_over.index("--model") + 1] == "vendor/model-a", str(a_over))
+    a_plain = opencode.build_args("ses_x")
+    check("build_args no override: no --agent",
+          "--agent" not in a_plain, str(a_plain))
+
+# qwen backend accepts agent/model keywords for interface parity (ignored)
+orig_runq = qwen.run_qwen
+qwen.run_qwen = lambda prompt, sid, resume, attachments=(), on_event=None: "QWEN OK"
+try:
+    q = qwen.run_agent("p", "sid", False, agent="plan", model="m")
+    check("qwen.run_agent accepts agent/model kwargs", q == "QWEN OK", str(q))
+finally:
+    qwen.run_qwen = orig_runq
+
+check("help lists agents/models",
+      "/agents" in tui_mod.render_help()[0]
+      and "/models" in tui_mod.render_help()[0])
+p_ag, h_ag = tui_mod.render_agents(
+    [{"id": "build", "name": "Build", "description": "Default", "mode": "primary"},
+     {"id": "plan", "name": "Plan", "description": "Planner", "mode": "primary"}],
+    [{"id": "explore", "name": "Explore", "description": "Search"}],
+    current="plan")
+check("agents render lists primary/subagents/current",
+      "build" in p_ag and "plan" in p_ag and "explore" in p_ag
+      and "not selectable" in p_ag and "current: plan" in p_ag
+      and "<- current" in p_ag and "<pre" in h_ag, p_ag[:300])
+p_ms, h_ms = tui_mod.render_models(["vendor/m1", "vendor/m2"], current="vendor/m2",
+                                   is_override=True)
+check("models render marks override",
+      "vendor/m2  <- current" in p_ms and "current: vendor/m2" in p_ms
+      and "(default)" not in p_ms and "<pre" in h_ms, p_ms[:200])
+
+meta_sends = []
+def capture_send_meta(svc, to, subject, body, thread_id, irt, refs, **kw):
+    meta_sends.append(body)
+    return {"id": "s"}
+orig_send_meta = core_gmail.send_reply
+core_gmail.send_reply = capture_send_meta
+orig_prog_meta, orig_ap_meta = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
+
+class MetaBackend:
+    name = "opencode"
+    timeout = 5
+    supports_approvals = False
+    default_model = "vendor/m1"
+    AGENTS = [
+        {"id": "build", "name": "Build", "description": "Default agent",
+         "mode": "primary", "hidden": False},
+        {"id": "plan", "name": "Plan", "description": "Read-only planner",
+         "mode": "primary", "hidden": False},
+        {"id": "explore", "name": "Explore", "description": "Search agent",
+         "mode": "subagent", "hidden": False},
+        {"id": "title", "name": "Title", "description": "Hidden",
+         "mode": "primary", "hidden": True},
+    ]
+    MODELS = ["vendor/m1", "vendor/m2", "vendor/m3"]
+    RUNS = []
+    @staticmethod
+    def new_session_id():
+        return "ses_meta_fresh"
+    @staticmethod
+    def list_agents():
+        return [dict(a) for a in MetaBackend.AGENTS]
+    @staticmethod
+    def list_models():
+        return list(MetaBackend.MODELS)
+    @staticmethod
+    def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
+                  title=None, stop_event=None, session_out=None, agent=None,
+                  model=None):
+        MetaBackend.RUNS.append({"session_id": session_id, "agent": agent,
+                                 "model": model, "prompt": prompt})
+        return "META ANSWER"
+
+meta_seq = [0]
+def run_meta_cmd(body, thread, ts, backend=None):
+    meta_sends.clear()
+    meta_seq[0] += 1
+    mid = f"m-meta{meta_seq[0]}"
+    svcM = FakeSvcCmd()
+    svcM.u.msgs.raws[mid] = cmd_msg_raw(body)
+    svcM.u.msgs.threads[mid] = thread
+    dispatch.handle_message(svcM, {"id": mid}, LABELS, ts,
+                            backend or MetaBackend)
+    return meta_sends[0] if meta_sends else ""
+
+with tempfile.TemporaryDirectory() as tdMC:
+    orig_pfM, orig_sfM = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(tdMC) / "pending.json"
+    core_sessions.SESSIONS_FILE = Path(tdMC) / "sessions.json"
+    try:
+        cmd_mod._agent_listing_cache.clear()
+        cmd_mod._model_listing_cache.clear()
+        MetaBackend.RUNS = []
+        MetaBackend.AGENTS = [dict(a) for a in [
+            {"id": "build", "name": "Build", "description": "Default agent",
+             "mode": "primary", "hidden": False},
+            {"id": "plan", "name": "Plan", "description": "Read-only planner",
+             "mode": "primary", "hidden": False},
+            {"id": "explore", "name": "Explore", "description": "Search agent",
+             "mode": "subagent", "hidden": False},
+            {"id": "title", "name": "Title", "description": "Hidden",
+             "mode": "primary", "hidden": True},
+        ]]
+        MetaBackend.MODELS = ["vendor/m1", "vendor/m2", "vendor/m3"]
+
+        tsA = {}
+        r = run_meta_cmd("/agents", "t-ag", tsA)
+        check("/agents lists primary + subagents, hides hidden",
+              "build" in r and "plan" in r and "explore" in r
+              and "subagents" in r and "Title" not in r
+              and "current: (opencode default)" in r, r[:300])
+        r = run_meta_cmd("/models", "t-ag", tsA)
+        check("/models lists all models with default marked",
+              "vendor/m1  <- current" in r and "vendor/m2" in r
+              and "vendor/m3" in r and "(default)" in r, r[:300])
+
+        # switch agent by number; subagents are not modes
+        r = run_meta_cmd("/agents 2", "t-ag", tsA)
+        check("/agents 2 sets thread agent",
+              "agent for this thread: plan" in r
+              and core_sessions.session_info(tsA["t-ag"])["agent"] == "plan",
+              r[:200])
+        saved = json.loads(core_sessions.SESSIONS_FILE.read_text())
+        check("agent override persisted with new session id",
+              saved["t-ag"]["agent"] == "plan"
+              and saved["t-ag"]["session_id"] == "ses_meta_fresh", str(saved))
+        check("/agents 3 refuses subagent (2 modes)",
+              "no agent #3" in run_meta_cmd("/agents 3", "t-ag", tsA))
+        check("/agents 99 out of range",
+              "no agent #99" in run_meta_cmd("/agents 99", "t-ag", tsA))
+        check("/agents bogus unknown",
+              "unknown target" in run_meta_cmd("/agents bogus", "t-ag", tsA))
+        check("/agents flag usage",
+              "usage" in run_meta_cmd("/agents -x", "t-ag", tsA))
+        check("/agents two args usage",
+              "usage" in run_meta_cmd("/agents 1 2", "t-ag", tsA))
+
+        # switch model by number
+        r = run_meta_cmd("/models 2", "t-ag", tsA)
+        check("/models 2 sets thread model",
+              "model for this thread: vendor/m2" in r
+              and core_sessions.session_info(tsA["t-ag"])["model"] == "vendor/m2",
+              r[:200])
+        check("/models out of range",
+              "no model #99" in run_meta_cmd("/models 99", "t-ag", tsA))
+        check("/models bogus unknown",
+              "unknown target" in run_meta_cmd("/models bogus", "t-ag", tsA))
+        check("/models flag usage",
+              "usage" in run_meta_cmd("/models -x", "t-ag", tsA))
+
+        # next agent run receives both overrides
+        MetaBackend.RUNS = []
+        run_meta_cmd("do the task", "t-ag", tsA)
+        check("overrides passed to backend run_agent",
+              MetaBackend.RUNS and MetaBackend.RUNS[-1]["agent"] == "plan"
+              and MetaBackend.RUNS[-1]["model"] == "vendor/m2"
+              and MetaBackend.RUNS[-1]["session_id"] == "ses_meta_fresh",
+              str(MetaBackend.RUNS[-1:]))
+        check("override run still answered",
+              any("META ANSWER" in s for s in meta_sends), str(meta_sends)[:120])
+
+        # snapshot binding: /agents listing then reorder -> old #2 wins
+        tsSnap = {}
+        cmd_mod._agent_listing_cache.clear()
+        run_meta_cmd("/agents", "t-snap", tsSnap)
+        MetaBackend.AGENTS = [MetaBackend.AGENTS[1], MetaBackend.AGENTS[0],
+                              MetaBackend.AGENTS[2], MetaBackend.AGENTS[3]]
+        r = run_meta_cmd("/agents 2", "t-snap", tsSnap)
+        check("agents number binds to seen snapshot",
+              core_sessions.session_info(tsSnap["t-snap"])["agent"] == "plan",
+              r[:150])
+        # stale snapshot target gone -> refuse, no mapping created
+        MetaBackend.AGENTS = [
+            {"id": "build", "name": "Build", "description": "Default agent",
+             "mode": "primary", "hidden": False},
+            {"id": "plan", "name": "Plan", "description": "Read-only planner",
+             "mode": "primary", "hidden": False},
+            {"id": "explore", "name": "Explore", "description": "Search agent",
+             "mode": "subagent", "hidden": False},
+            {"id": "title", "name": "Title", "description": "Hidden",
+             "mode": "primary", "hidden": True},
+        ]
+        tsStale = {}
+        cmd_mod._agent_listing_cache.clear()
+        run_meta_cmd("/agents", "t-stale", tsStale)
+        MetaBackend.AGENTS = [a for a in MetaBackend.AGENTS if a["id"] != "plan"]
+        r = run_meta_cmd("/agents 2", "t-stale", tsStale)
+        check("stale snapshot agent refused",
+              "no agent #2" in r or "no longer available" in r, r[:150])
+        check("refused agent switch creates no mapping", "t-stale" not in tsStale)
+        MetaBackend.AGENTS = [
+            {"id": "build", "name": "Build", "description": "Default agent",
+             "mode": "primary", "hidden": False},
+            {"id": "plan", "name": "Plan", "description": "Read-only planner",
+             "mode": "primary", "hidden": False},
+            {"id": "explore", "name": "Explore", "description": "Search agent",
+             "mode": "subagent", "hidden": False},
+            {"id": "title", "name": "Title", "description": "Hidden",
+             "mode": "primary", "hidden": True},
+        ]
+
+        # snapshot binding for models
+        tsMS = {}
+        cmd_mod._model_listing_cache.clear()
+        run_meta_cmd("/models", "t-msnap", tsMS)
+        MetaBackend.MODELS = ["vendor/m3", "vendor/m2", "vendor/m1"]
+        run_meta_cmd("/models 1", "t-msnap", tsMS)
+        check("models number binds to seen snapshot",
+              core_sessions.session_info(tsMS["t-msnap"])["model"] == "vendor/m1",
+              str(tsMS.get("t-msnap")))
+        tsMStale = {}
+        cmd_mod._model_listing_cache.clear()
+        run_meta_cmd("/models", "t-mstale", tsMStale)
+        MetaBackend.MODELS = ["vendor/m3", "vendor/m1"]
+        r = run_meta_cmd("/models 2", "t-mstale", tsMStale)
+        check("stale snapshot model refused",
+              "no model #2" in r or "no longer available" in r, r[:150])
+        check("refused model switch creates no mapping", "t-mstale" not in tsMStale)
+        MetaBackend.MODELS = ["vendor/m1", "vendor/m2", "vendor/m3"]
+
+        # reset overrides
+        r = run_meta_cmd("/agents default", "t-ag", tsA)
+        check("/agents default clears override",
+              "cleared" in r and "agent" not in core_sessions.session_info(tsA["t-ag"]),
+              r[:150])
+        r = run_meta_cmd("/models default", "t-ag", tsA)
+        check("/models default clears override + names default",
+              "cleared" in r and "vendor/m1" in r
+              and "model" not in core_sessions.session_info(tsA["t-ag"]),
+              r[:150])
+        tsEmpty = {}
+        r = run_meta_cmd("/agents default", "t-empty", tsEmpty)
+        check("/agents default on unmapped thread does not create mapping",
+              "cleared" in r and "t-empty" not in tsEmpty, r[:150])
+
+        # chained switch + request applies the switch to that email's run
+        MetaBackend.RUNS = []
+        tsChain = {}
+        run_meta_cmd("/agents 2\nrun with plan", "t-mchain", tsChain)
+        check("chained /agents n + request runs with the new agent",
+              MetaBackend.RUNS and MetaBackend.RUNS[-1]["agent"] == "plan"
+              and "run with plan" in MetaBackend.RUNS[-1]["prompt"],
+              str(MetaBackend.RUNS[-1:]))
+        MetaBackend.RUNS = []
+        tsMC = {}
+        run_meta_cmd("/models 3\nrun with m3", "t-mchain2", tsMC)
+        check("chained /models n + request runs with the new model",
+              MetaBackend.RUNS and MetaBackend.RUNS[-1]["model"] == "vendor/m3",
+              str(MetaBackend.RUNS[-1:]))
+
+        # qwen backend -> polite notice
+        r = run_meta_cmd("/agents", "t-q2", {}, qwen)
+        check("/agents needs opencode backend",
+              "needs the opencode backend" in r, r[:150])
+        r = run_meta_cmd("/models", "t-q2", {}, qwen)
+        check("/models needs opencode backend",
+              "needs the opencode backend" in r, r[:150])
+    finally:
+        core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfM, orig_sfM
+core_gmail.send_reply = orig_send_meta
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog_meta, orig_ap_meta
+cmd_mod._agent_listing_cache.clear()
+cmd_mod._model_listing_cache.clear()
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
