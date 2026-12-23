@@ -24,11 +24,13 @@ def _create_label(svc, name):
             "messageListVisibility": "show"}
     color = LABEL_COLORS.get(name)
     if color:
-        # colors are cosmetic: retry uncolored if the API rejects the palette
+        # colors are cosmetic: retry uncolored if the API rejects the palette.
+        # Gmail requires backgroundColor AND textColor to be defined together.
         try:
             return svc.users().labels().create(
                 userId="me",
-                body={**body, "color": {"backgroundColor": color}}).execute()
+                body={**body, "color": {"backgroundColor": color,
+                                        "textColor": "#ffffff"}}).execute()
         except Exception:
             log.info("label %s: color %s rejected; creating uncolored", name, color)
     return svc.users().labels().create(userId="me", body=body).execute()
