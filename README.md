@@ -32,13 +32,14 @@ you@anywhere ◀──reply───────┘  in-thread, from the daemon 
   into TUI-style **digest emails** (a "redrawn screen" per flush); `live` sends one plain
   email per event.
 - **TUI-style emails** — replies are `multipart/alternative`: a monospace, box-drawn HTML
-  layout (session header bar, tool-call panels, token/cost footer) with a plain-text
-  fallback, built to survive Gmail's sanitizer (inline styles, hard-wrapped art, dark-mode
-  opt-out). See [Gmail-native UI](#gmail-native-ui).
+  layout (session header bar, tool-call panels, token/cost + tok/s footers) that renders the
+  agent's Markdown as styled HTML, with a plain-text fallback, built to survive Gmail's
+  sanitizer (inline styles, hard-wrapped art, dark-mode opt-out). See
+  [Gmail-native UI](#gmail-native-ui).
 - **Gmail-native UI** — the daemon maintains an `Agent` label hierarchy (`Agent/Active`,
-  `Agent/Waiting`, `Agent/Done`, `Agent/Error`) so the Gmail sidebar works as the agent's
-  session board, and every summary reply carries in-Gmail navigation buttons (label
-  searches + a prefilled "New task" compose link). No external links, nothing installed.
+  `Agent/Waiting`, `Agent/Done`, `Agent/Error`) in its own mailbox, and every summary reply
+  carries in-Gmail navigation buttons (`from:`-based searches + a prefilled "New task"
+  compose link) that work in any mailbox. No external links, nothing installed.
 - **Reply commands** — `/status`, `/sessions`, `/open <n>`, `/tail [n]`, `/stop`, `/help`
   are answered locally by the daemon (no agent run, no quota).
 - **Email approval gates** (qwen backend) — with `approval_mode: "confirm"`, dangerous tools
