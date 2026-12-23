@@ -1746,9 +1746,14 @@ fake_oc_list.write_text("""#!/usr/bin/env python3
 import json, sys
 args = sys.argv
 if len(args) > 2 and args[1] == "session" and args[2] == "list":
-    n = 50
-    if "-n" in args:
-        n = int(args[args.index("-n") + 1])
+    # the daemon must always request machine-readable, bounded output
+    if "--format" not in args or args[args.index("--format") + 1] != "json":
+        print("missing --format json", file=sys.stderr)
+        sys.exit(2)
+    if "-n" not in args:
+        print("missing -n", file=sys.stderr)
+        sys.exit(3)
+    n = int(args[args.index("-n") + 1])
     rows = [{"id": "ses_%022d" % i, "title": "session %d" % i,
              "updated": 1797999237449 - i, "directory": "/tmp/proj"}
             for i in range(min(n, 5))]
@@ -1900,6 +1905,167 @@ with tempfile.TemporaryDirectory() as tdSA:
         core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pf6, orig_sf6
 core_gmail.send_reply = orig_send6
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog6, orig_ap6
+
+# ---------- review-fix regressions (pre-push review of the session feature) ----------
+print("[review fix regressions]")
+from agents import commands as cmd_mod
+
+rf_sends = []
+def capture_send7(svc, to, subject, body, thread_id, irt, refs, **kw):
+    rf_sends.append(body)
+    return {"id": "s"}
+orig_send7 = core_gmail.send_reply
+orig_prog7, orig_ap7 = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
+core_gmail.send_reply = capture_send7
+
+class FakeListBackend:
+    name = "opencode"
+    timeout = 5
+    supports_approvals = False
+    CURRENT = []
+    @staticmethod
+    def new_session_id():
+        return "ses_" + os.urandom(6).hex()
+    @staticmethod
+    def list_sessions(limit=50):
+        return list(FakeListBackend.CURRENT)[:limit]
+
+rf_seq = [0]
+def run_rf(body, thread, ts, backend=FakeListBackend):
+    rf_sends.clear()
+    rf_seq[0] += 1
+    mid = f"m-rf{rf_seq[0]}"
+    svcC3 = FakeSvcCmd()
+    svcC3.u.msgs.raws[mid] = cmd_msg_raw(body)
+    svcC3.u.msgs.threads[mid] = thread
+    dispatch.handle_message(svcC3, {"id": mid}, LABELS, ts, backend)
+    return rf_sends[0] if rf_sends else ""
+
+def rf_rows(n):
+    return [{"id": "ses_row%04d" % i, "title": "row %d" % i,
+             "updated": 1797999237449 - i, "directory": "/tmp/d"}
+            for i in range(n)]
+
+with tempfile.TemporaryDirectory() as tdRF:
+    orig_pf7, orig_sf7 = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(tdRF) / "pending.json"
+    core_sessions.SESSIONS_FILE = Path(tdRF) / "sessions.json"
+    try:
+        # FAIL 1: aligned window — deep rows are listable AND resumable
+        cmd_mod._listing_cache.clear()
+        FakeListBackend.CURRENT = rf_rows(150)
+        tsF1 = {}
+        r = run_rf("/opencode 200", "t-rf1", tsF1)
+        check("150-row listing renders", "row 149" in r, r[:120])
+        r = run_rf("/resume 150", "t-rf1", tsF1)
+        check("resume deep row (aligned window)",
+              core_sessions.session_info(tsF1.get("t-rf1", {}))["session_id"]
+              == "ses_row0149", str(tsF1))
+        # a number beyond the last (short) snapshot falls back to the fresh list
+        cmd_mod._listing_cache.clear()
+        tsF1b = {}
+        run_rf("/opencode", "t-rf1b", tsF1b)          # default 50-row snapshot
+        r = run_rf("/resume 150", "t-rf1b", tsF1b)
+        check("beyond-snapshot number falls back to fresh listing",
+              core_sessions.session_info(tsF1b.get("t-rf1b", {}))["session_id"]
+              == "ses_row0149", str(tsF1b))
+
+        # FAIL 2: '<- this thread' marks ONLY the current thread's session
+        cmd_mod._listing_cache.clear()
+        FakeListBackend.CURRENT = rf_rows(3)
+        tsF2 = {"t-rf2a": core_sessions.new_entry("ses_row0001", "A"),
+                "t-rf2b": core_sessions.new_entry("ses_row0002", "B")}
+        r = run_rf("/opencode", "t-rf2a", tsF2)
+        marked = [l for l in r.splitlines() if "this thread" in l]
+        check("marker only for current thread",
+              len(marked) == 1 and "ses_row0001" in marked[0], str(marked))
+
+        # FAIL 3: numeric /resume binds to the listing the user saw
+        cmd_mod._listing_cache.clear()
+        FakeListBackend.CURRENT = rf_rows(3)          # [row0, row1, row2]
+        tsF3 = {}
+        run_rf("/opencode", "t-rf3", tsF3)            # snapshot: #2 = ses_row0001
+        FakeListBackend.CURRENT = [rf_rows(3)[2], rf_rows(3)[0], rf_rows(3)[1]]
+        r = run_rf("/resume 2", "t-rf3", tsF3)        # reordered: row1 still listed
+        check("resume 2 binds to the snapshot the user saw",
+              core_sessions.session_info(tsF3.get("t-rf3", {}))["session_id"]
+              == "ses_row0001", str(tsF3))
+        # snapshot target gone from the fresh listing -> refuse, clear cache
+        cmd_mod._listing_cache.clear()
+        FakeListBackend.CURRENT = rf_rows(2)          # [row0, row1]
+        tsF3b = {}
+        run_rf("/opencode", "t-rf3b", tsF3b)          # snapshot: #2 = ses_row0001
+        FakeListBackend.CURRENT = rf_rows(1)          # row1 vanished
+        r = run_rf("/resume 2", "t-rf3b", tsF3b)
+        check("resume missing id refuses", "no longer listed" in r, r[:150])
+        check("stale cache cleared on refusal", "t-rf3b" not in cmd_mod._listing_cache)
+
+        # WARN 4: malformed limit -> usage notice, no silent no-reply
+        cmd_mod._listing_cache.clear()
+        FakeListBackend.CURRENT = rf_rows(5)
+        r = run_rf("/opencode \u00b2", "t-rf4", {})
+        check("opencode unicode-digit limit -> usage", "usage" in r, r[:120])
+        r = run_rf("/opencode 999", "t-rf4", {})
+        check("opencode limit clamps (no crash)", "row 4" in r, r[:120])
+
+        # WARN 5: untrusted timestamps + save-failure rollback
+        check("_when out-of-range -> ?", tui_mod._when(10**15) == "?"
+              and tui_mod._when(10**18) == "?")
+        cmd_mod._listing_cache.clear()
+        FakeListBackend.CURRENT = rf_rows(2)
+        tsF5 = {"t-rf5": core_sessions.new_entry("ses_old", "keep me")}
+        def boom_save(*a, **k):
+            raise RuntimeError("disk full")
+        orig_save7 = core_sessions.save_sessions
+        core_sessions.save_sessions = boom_save
+        r = run_rf("/resume ses_row0001", "t-rf5", tsF5)
+        check("save failure -> user notice", "could not update" in r, r[:120])
+        check("save failure -> rollback",
+              core_sessions.session_info(tsF5["t-rf5"])["session_id"] == "ses_old",
+              str(tsF5))
+        core_sessions.save_sessions = orig_save7
+
+        # WARN 6: backend=None /new fallback keeps the ses_ prefix
+        tsF6 = {}
+        ctxF6 = cmd_mod.CommandContext(None, "s@e.c", "sub", "t-rf6", "m", "<m>",
+                                       "", LABELS, tsF6, backend=None)
+        cmd_mod.respond("new", [], ctxF6)
+        check("new fallback id has ses_ prefix",
+              core_sessions.session_info(tsF6.get("t-rf6", {}))["session_id"]
+              .startswith("ses_"), str(tsF6))
+
+        # WARN 9: legacy string values + missing entries through /resume and /new
+        cmd_mod._listing_cache.clear()
+        FakeListBackend.CURRENT = rf_rows(2)
+        tsF7 = {"t-rf7-legacy": "legacy-uuid-string"}
+        r = run_rf("/resume 1", "t-rf7-legacy", tsF7)
+        check("resume over legacy string value",
+              core_sessions.session_info(tsF7["t-rf7-legacy"])["session_id"]
+              == "ses_row0000", str(tsF7))
+        tsF7c = {}
+        r = run_rf("/resume ses_row0000", "t-rf7-none", tsF7c)
+        check("resume creates entry for a new thread",
+              core_sessions.session_info(tsF7c.get("t-rf7-none", {}))["session_id"]
+              == "ses_row0000", str(tsF7c))
+        r = run_rf("/new", "t-rf7-legacy", tsF7)
+        check("new over legacy value",
+              core_sessions.session_info(tsF7["t-rf7-legacy"])["session_id"]
+              .startswith("ses_"), str(tsF7))
+
+        # CLI-supplied fields render escaped (no injection, single escaping)
+        FakeListBackend.CURRENT = [
+            {"id": "ses_evil", "title": "<script>alert(1)</script> & \"q\"",
+             "updated": 1797999237449, "directory": "/tmp/<b>"}]
+        p_ev, h_ev = tui_mod.render_opencode_sessions(FakeListBackend.CURRENT, set())
+        check("evil title escaped in html",
+              "<script>" not in h_ev and "&lt;script&gt;" in h_ev
+              and "&amp;amp;" not in h_ev, h_ev[-250:])
+    finally:
+        core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pf7, orig_sf7
+core_gmail.send_reply = orig_send7
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog7, orig_ap7
+cmd_mod._listing_cache.clear()
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

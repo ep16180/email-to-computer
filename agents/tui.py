@@ -412,10 +412,13 @@ def render_help(unknown=None):
 
 
 def _when(ts_ms):
-    """'HH:MM:SS' for today, 'MM/DD HH:MM' otherwise; '?' when unknown."""
+    """'HH:MM:SS' for today, 'MM/DD HH:MM' otherwise; '?' when unknown/invalid."""
     if not ts_ms:
         return "?"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0)
+    try:
+        dt = datetime.fromtimestamp(ts_ms / 1000.0)
+    except (OverflowError, OSError, ValueError):
+        return "?"  # CLI-supplied timestamps are untrusted input
     if dt.date() == datetime.now().date():
         return dt.strftime("%H:%M:%S")
     return dt.strftime("%m/%d %H:%M")

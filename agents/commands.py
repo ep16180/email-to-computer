@@ -99,6 +99,24 @@ def _help(ctx, args):
     return tui.render_help()
 
 
+LIST_LIMIT = 200       # aligned window: everything /opencode can show, /resume accepts
+LISTING_TTL = 900      # seconds a /opencode snapshot stays valid for /resume <n>
+
+# thread_id -> (rows, ts): binds /resume <n> to the listing the user actually
+# saw, so a reorder between the two commands cannot attach the wrong session
+_listing_cache = {}
+
+
+def _attached_ids(ctx):
+    """Session ids attached to THIS thread only.
+
+    The marker must not leak attachment info across Gmail threads: only the
+    current thread's own session is marked '<- this thread'.
+    """
+    cur = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))["session_id"]
+    return {cur} if cur else set()
+
+
 def _opencode(ctx, args):
     """/opencode [n] — list the opencode server's sessions (TUI + email)."""
     lister = getattr(ctx.backend, "list_sessions", None) if ctx.backend else None
@@ -107,16 +125,19 @@ def _opencode(ctx, args):
         return tui.render_plain_notice(
             f"/opencode needs the opencode backend (current: {backend})")
     limit = 50
-    if args and args[0].isdigit():
-        limit = max(1, min(200, int(args[0])))
+    if args:
+        try:
+            # int() accepts unicode digits and rejects look-alikes like '²'
+            limit = max(1, min(LIST_LIMIT, int(args[0])))
+        except ValueError:
+            return tui.render_plain_notice(
+                f"usage: /opencode [n]  (1-{LIST_LIMIT} sessions to list)")
     try:
         rows = lister(limit)
     except Exception as exc:
         return tui.render_plain_notice(f"could not list sessions: {exc}")
-    attached = {sessions.session_info(v)["session_id"]
-                for v in ctx.thread_sessions.values()}
-    attached.discard("")
-    return tui.render_opencode_sessions(rows, attached)
+    _listing_cache[ctx.thread_id] = (rows, time.time())
+    return tui.render_opencode_sessions(rows, _attached_ids(ctx))
 
 
 def _resume(ctx, args):
@@ -130,51 +151,92 @@ def _resume(ctx, args):
         return tui.render_plain_notice(
             "usage: /resume <n>  (n from /opencode)  or  /resume ses_… id")
     try:
-        rows = lister(100)
+        rows = lister(LIST_LIMIT)
     except Exception as exc:
         return tui.render_plain_notice(f"could not list sessions: {exc}")
+    by_id = {r["id"]: r for r in rows}
     arg = args[0]
     target = None
     if arg.startswith("ses_"):
         # validate against the listing: --session CREATES unknown ids, so a
         # typo must not silently start a fresh session
-        target = next((r for r in rows if r["id"] == arg), None)
+        target = by_id.get(arg)
         if target is None:
             return tui.render_plain_notice(
-                f"session {arg} not found in the last 100 — run /opencode to browse")
+                f"session {arg} not found in the last {LIST_LIMIT} — "
+                "run /opencode to browse")
     else:
         try:
             n = int(arg)
         except ValueError:
             return tui.render_plain_notice(
                 f"unknown target {arg!r} — use a number from /opencode or a ses_… id")
-        if n < 1 or n > len(rows):
+        # numbers resolve against THIS thread's recent /opencode snapshot when
+        # one is fresh and covers the number (the listing the user saw); a
+        # number beyond the snapshot falls back to the current listing — there
+        # is nothing to bind to, so no drift risk. Either way the id must
+        # still exist server-side
+        snap = _listing_cache.get(ctx.thread_id)
+        source = rows
+        if snap and time.time() - snap[1] <= LISTING_TTL and n <= len(snap[0]):
+            source = snap[0]
+        if n < 1 or n > len(source):
             return tui.render_plain_notice(
-                f"no session #{n} (there are {len(rows)}) — run /opencode")
-        target = rows[n - 1]
+                f"no session #{n} (there are {len(source)}) — run /opencode")
+        target = source[n - 1]
+        if target["id"] not in by_id:
+            _listing_cache.pop(ctx.thread_id, None)
+            return tui.render_plain_notice(
+                "that session is no longer listed — run /opencode and retry")
     entry = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
     entry["session_id"] = target["id"]
     entry["status"] = "resumed"
     entry["updated"] = time.time()
-    ctx.thread_sessions[ctx.thread_id] = entry
-    sessions.save_sessions(ctx.thread_sessions)
-    log.info("thread %s attached to session %s", ctx.thread_id, target["id"])
-    return tui.render_resume(target)
+    return _commit_attach(
+        ctx, entry, lambda: tui.render_resume(target),
+        f"thread {ctx.thread_id} attached to session {target['id']}")
 
 
 def _new(ctx, args):
     """/new — detach this thread; the next email starts a fresh session."""
     entry = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
     old = entry.get("session_id") or "(none)"
-    fresh = (ctx.backend.new_session_id() if ctx.backend
-             else str(uuid.uuid4()))
+    if ctx.backend is not None:
+        fresh = ctx.backend.new_session_id()
+    else:
+        # opencode requires the ses_ prefix; keep it even on the fallback path
+        fresh = "ses_" + uuid.uuid4().hex[:22]
     entry["session_id"] = fresh
     entry["status"] = "new"
     entry["updated"] = time.time()
+    _listing_cache.pop(ctx.thread_id, None)  # snapshot is stale after detaching
+    return _commit_attach(
+        ctx, entry, lambda: tui.render_new(old, fresh),
+        f"thread {ctx.thread_id} detached: {old} -> {fresh}")
+
+
+def _commit_attach(ctx, entry, render_fn, log_msg):
+    """Commit `entry` as this thread's mapping: render FIRST, then save.
+
+    Any failure rolls the in-memory mapping back, so a mutation is never
+    left without a user-facing confirmation (and disk/memory can't diverge).
+    """
+    prev = ctx.thread_sessions.get(ctx.thread_id)
     ctx.thread_sessions[ctx.thread_id] = entry
-    sessions.save_sessions(ctx.thread_sessions)
-    log.info("thread %s detached: %s -> %s", ctx.thread_id, old, fresh)
-    return tui.render_new(old, fresh)
+    try:
+        result = render_fn()                    # render before touching disk
+        sessions.save_sessions(ctx.thread_sessions)
+    except Exception:
+        if prev is None:
+            ctx.thread_sessions.pop(ctx.thread_id, None)
+        else:
+            ctx.thread_sessions[ctx.thread_id] = prev
+        log.exception("session mapping change failed; rolled back")
+        return tui.render_plain_notice(
+            "could not update the session mapping — try again")
+    if log_msg:
+        log.info(log_msg)
+    return result
 
 
 _COMMANDS = {"status": _status, "sessions": _sessions, "open": _open,
