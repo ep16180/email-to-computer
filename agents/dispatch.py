@@ -39,7 +39,7 @@ from core.config import (ALLOWED_SENDERS, APPROVAL_MODE, APPROVAL_TIMEOUT,
                          APPROVALS_DIR, ATTACHMENT_DIR, FAILED_LABEL,
                          MAX_SEND_ATTEMPTS, PROCESSED_LABEL, PROGRESS_UPDATES,
                          PROGRESS_BATCH_EVENTS, PROGRESS_FLUSH_SECONDS,
-                         STATUS_LABELS)
+                         SIGNATURE_SUFFIX, STATUS_LABELS)
 
 log = logging.getLogger("email-agent")
 
@@ -147,6 +147,9 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
         while cmd:
             commands.respond(cmd, cmd_args, ctx)
             body = parse.command_remainder(body)
+            # a mail-client signature below the request is noise for chained
+            # commands (config: signature_suffix); regular messages keep theirs
+            body = parse.strip_signature(body, SIGNATURE_SUFFIX)
             cmd, cmd_args = parse.extract_command(body)
         if not body.strip():
             # pure command: answered, nothing left for the agent

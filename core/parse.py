@@ -111,3 +111,37 @@ def command_remainder(text):
     while idx < len(lines) and not lines[idx].strip():
         idx += 1
     return "\n".join(lines[idx + 1:]).strip()
+
+
+def _sig_norm(line):
+    """Lowercase, collapse whitespace, drop markdown emphasis markers."""
+    s = " ".join(str(line).split()).lower()
+    return s.strip("*_ \t")
+
+
+def strip_signature(text, patterns):
+    """Strip a trailing sign-off block (config: signature_suffix).
+
+    `patterns` are case-insensitive literal lines; emphasis markers (*name*,
+    _name_) and surrounding whitespace are ignored when matching, so one
+    plain "Some Name" entry covers "Some Name", "*Some Name*", "_Some Name_".
+    Blank lines between/above matched lines are consumed; repeated sign-offs
+    ("Sincerely," twice) are handled line by line. Only the END of `text` is
+    stripped; a signature-only text becomes ''. With no patterns the text is
+    returned unchanged.
+    """
+    if not text:
+        return text or ""
+    lowered = {_sig_norm(p) for p in (patterns or [])}
+    lowered.discard("")
+    if not lowered:
+        return text
+    lines = str(text).splitlines()
+    cut = len(lines)
+    while cut > 0:
+        norm = _sig_norm(lines[cut - 1])
+        if not norm or norm in lowered:
+            cut -= 1
+            continue
+        break
+    return "\n".join(lines[:cut])

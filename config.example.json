@@ -27,6 +27,7 @@
   "update_check_hours": 24,
   "update_repo": "ep16180/email-to-computer",
   "auto_update": false,
+  "signature_suffix": ["Best regards,", "Your Name"],
   "approval_mode": "off",
   "approval_tools": ["Bash", "Write", "Edit"],
   "approval_timeout": 600

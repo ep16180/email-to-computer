@@ -2177,5 +2177,47 @@ check("chain: quoted text excluded from prompt",
 core_gmail.send_reply = orig_send8
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog8, orig_ap8
 
+# ---------- signature suffix (chained-command requests) ----------
+print("[signature suffix]")
+check("strip basic", core_parse.strip_signature(
+    "question\nSincerely,\n*Some Name*", ["Sincerely,", "Some Name"]) == "question")
+check("strip doubled sign-off + emphasis", core_parse.strip_signature(
+    "q\nSincerely,\nSincerely,\n_Some Name_", ["sincerely,", "some name"]) == "q")
+check("strip trailing blanks after request", core_parse.strip_signature(
+    "q\n\nSincerely,\nSome Name\n", ["Sincerely,", "Some Name"]) == "q")
+check("middle sign-off kept", core_parse.strip_signature(
+    "Sincerely,\nreal question", ["Sincerely,"]) == "Sincerely,\nreal question")
+check("word-inside-line not matched", core_parse.strip_signature(
+    "question about the word sincerely,\nnot a signature", ["Sincerely,"])
+    == "question about the word sincerely,\nnot a signature")
+check("no patterns -> unchanged", core_parse.strip_signature(
+    "q\nSincerely,", []) == "q\nSincerely,")
+check("signature-only -> empty", core_parse.strip_signature(
+    "Sincerely,\nSome Name", ["Sincerely,", "Some Name"]) == "")
+check("empty text", core_parse.strip_signature("", ["x"]) == ""
+      and core_parse.strip_signature(None, ["x"]) == "")
+
+orig_sig = dispatch.SIGNATURE_SUFFIX
+dispatch.SIGNATURE_SUFFIX = ["Sincerely,", "Some Name"]
+orig_send_sig = core_gmail.send_reply   # the chaining section restored the
+core_gmail.send_reply = capture_send8   # real send — re-capture for sends checks
+sends, ts, labeled = run_chain("/resume 1\nsummarize this\nSincerely,\n*Some Name*", "t-sig1")
+check("chain: signature stripped from agent prompt",
+      ChainBackend.CALLS and "summarize this" in ChainBackend.CALLS[0][0]
+      and "Sincerely" not in ChainBackend.CALLS[0][0]
+      and "Some Name" not in ChainBackend.CALLS[0][0],
+      str(ChainBackend.CALLS)[:200])
+sends, ts, labeled = run_chain("/status\n\nSincerely,\nSome Name", "t-sig2")
+check("chain: signature-only remainder is a pure command",
+      len(sends) == 1 and ChainBackend.CALLS == [],
+      str([s[:40] for s in sends]) + str(ChainBackend.CALLS))
+sends, ts, labeled = run_chain("plain question\nSincerely,\nSome Name", "t-sig3")
+check("regular text: signature still read by the agent",
+      ChainBackend.CALLS and "Sincerely" in ChainBackend.CALLS[0][0]
+      and "Some Name" in ChainBackend.CALLS[0][0],
+      str(ChainBackend.CALLS)[:200])
+dispatch.SIGNATURE_SUFFIX = orig_sig
+core_gmail.send_reply = orig_send_sig
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

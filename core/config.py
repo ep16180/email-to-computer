@@ -61,6 +61,12 @@ DEFAULTS = {
     "auto_update": False,        # apply updates in place between poll passes
                                  # (git pull --ff-only + pip install + exit for
                                  # supervisor restart; requires the service install)
+    "signature_suffix": [],      # trailing sign-off lines (e.g. ["Sincerely,", "Your Name"])
+                                 # stripped from the request when a /command line
+                                 # chains it; regular messages are untouched.
+                                 # Case-insensitive, *emphasis* markers ignored.
+                                 # Keep personal suffixes in config.json (gitignored),
+                                 # never in committed code.
     "approval_mode": "off",      # off | confirm — gate approval_tools on an email reply
     "approval_tools": ["Bash", "Write", "Edit"],
     "approval_timeout": 600,     # seconds a tool call waits for an approval reply
@@ -119,6 +125,7 @@ UI_LABELS = _as_bool(CFG["ui_labels"])
 UI_DAEMON_ADDRESS = CFG.get("ui_daemon_address") or FROM_ADDRESS
 PROGRESS_BATCH_EVENTS = int(CFG["progress_batch_events"])
 PROGRESS_FLUSH_SECONDS = int(CFG["progress_flush_seconds"])
+SIGNATURE_SUFFIX = [str(s) for s in (CFG.get("signature_suffix") or []) if str(s).strip()]
 UPDATE_CHECK = _as_bool(CFG["update_check"])
 UPDATE_CHECK_HOURS = int(CFG["update_check_hours"])
 UPDATE_REPO = str(CFG["update_repo"])

@@ -132,6 +132,7 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `update_check_hours` | `24` | Minimum hours between release checks. |
 | `update_repo` | `"ep16180/email-to-computer"` | Repo whose latest GitHub release is the update source. |
 | `auto_update` | `false` | Apply updates in place between poll passes (see [Versioning & updates](#versioning--updates)). |
+| `signature_suffix` | `[]` | Trailing sign-off lines (e.g. `["Sincerely,", "Your Name"]`) stripped from the request when a `/command` line chains it — case-insensitive, `*emphasis*` ignored. Regular messages are untouched. Keep personal suffixes in `config.json` (gitignored). |
 | `approval_mode` | `"off"` | `"off"` \| `"confirm"` — gate `approval_tools` on an email reply (qwen backend only). |
 | `approval_tools` | `["Bash", "Write", "Edit"]` | Tool names gated when `approval_mode` is `"confirm"`. |
 | `approval_timeout` | `600` | Seconds a gated tool call waits for a YES/NO reply before being blocked. Must be lower than `qwen_timeout`. |
@@ -234,7 +235,9 @@ attaches the thread to session #14, answers the resume confirmation, then runs t
 thread. Several command lines may be chained (`/opencode` + `/resume 3` + question works,
 because the listing is cached before the resume reads it). Quoted text below your request
 is ignored as usual, and a message with no non-command remainder behaves exactly like a
-plain command.
+plain command. If your mail client appends a signature to chained messages, list its lines
+in `signature_suffix` (config) — they're stripped from the request automatically; regular
+emails keep their signature.
 
 **Resuming TUI sessions.** The opencode server's session store is global: sessions started
 directly in the opencode TUI — from any directory — can be continued over email.
