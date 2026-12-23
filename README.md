@@ -238,9 +238,16 @@ with the confirmation and then an automatic "what has been done in this session"
 lines may be chained (`/opencode` + `/resume 3` + question works, because the listing is
 cached before the resume reads it). Quoted text below your request
 is ignored as usual, and a message with no non-command remainder behaves exactly like a
-plain command. If your mail client appends a signature to chained messages, list its lines
-in `signature_suffix` (config) — they're stripped from the request automatically; regular
-emails keep their signature.
+plain command.
+
+**Mail-client footers on chained requests.** If your client appends a signature (or a legal
+disclaimer) below the request, chained-command messages strip it automatically: a
+standalone `--` line ends the request (RFC 3676 — everything after it is boilerplate), and
+trailing sign-off lines listed in `signature_suffix` (config) are removed around it —
+whether the signature sits above or below the `--`. If nothing but footer remains, the
+request is empty (so `/resume 14 -s` + signature still auto-summarizes). Regular,
+non-command emails are never touched. Edge case: a genuine request containing a standalone
+`--` line would be truncated — keep such text in a non-command email.
 
 **Resuming TUI sessions.** The opencode server's session store is global: sessions started
 directly in the opencode TUI — from any directory — can be continued over email.

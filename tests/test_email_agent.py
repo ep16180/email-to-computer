@@ -2316,5 +2316,87 @@ with tempfile.TemporaryDirectory() as tdS:
 core_gmail.send_reply = orig_send_s
 cmd_mod._listing_cache.clear()
 
+# ---------- boilerplate cut (RFC 3676 '--' rule) ----------
+print("[boilerplate cut]")
+check("test7 shape -> empty", core_parse.strip_request_boilerplate(
+    "Sincerely,\n*Some Name*\n\n--\n\n\nIMPORTANT NOTICE: legal blah\nmore blah",
+    ["Sincerely,", "Some Name"]) == "")
+check("rfc3676 order (sig after --)", core_parse.strip_request_boilerplate(
+    "the request\n\n--\nSincerely,\nSome Name\nlegal blah",
+    ["Sincerely,", "Some Name"]) == "the request")
+check("request + sig + disclaimer", core_parse.strip_request_boilerplate(
+    "what did we work on?\nSincerely,\n*Some Name*\n\n--\n\ndisclaimer line",
+    ["Sincerely,", "Some Name"]) == "what did we work on?")
+check("no separator: sig strip still applies", core_parse.strip_request_boilerplate(
+    "question\nSincerely,\nSome Name", ["Sincerely,", "Some Name"]) == "question")
+check("dashes inside a line are not a separator", core_parse.strip_request_boilerplate(
+    "a -- b\nc line", []) == "a -- b\nc line")
+check("--- is not a separator", core_parse.strip_request_boilerplate(
+    "text\n---\nmore", []) == "text\n---\nmore")
+check("no patterns, no separator: unchanged", core_parse.strip_request_boilerplate(
+    "plain text", []) == "plain text")
+check("empty/none", core_parse.strip_request_boilerplate("", ["x"]) == ""
+      and core_parse.strip_request_boilerplate(None, ["x"]) == "")
+
+orig_send_b = core_gmail.send_reply
+core_gmail.send_reply = capture_send8
+dispatch.SIGNATURE_SUFFIX = ["Sincerely,", "Some Name"]
+with tempfile.TemporaryDirectory() as tdB:
+    orig_pfB, orig_sfB = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(tdB) / "pending.json"
+    core_sessions.SESSIONS_FILE = Path(tdB) / "sessions.json"
+    try:
+        # Test7 shape end-to-end: -s + signature + '--' + disclaimer -> summary runs
+        cmd_mod._listing_cache.clear()
+        ChainBackend.CALLS.clear()
+        ch_sends.clear()
+        svcC8 = FakeSvcCmd()
+        svcC8.u.msgs.raws["m-b1"] = cmd_msg_raw(
+            "/resume 1 -s\nSincerely,\n*Some Name*\n\n--\n\n\n"
+            "IMPORTANT NOTICE: legal blah blah")
+        svcC8.u.msgs.threads["m-b1"] = "t-bg1"
+        dispatch.handle_message(svcC8, {"id": "m-b1"}, LABELS, {}, ChainBackend)
+        check("test7 shape: summary fires despite the footer",
+              ChainBackend.CALLS
+              and cmd_mod.SUMMARIZE_PROMPT in ChainBackend.CALLS[0][0]
+              and "IMPORTANT NOTICE" not in ChainBackend.CALLS[0][0],
+              str(ChainBackend.CALLS)[:200])
+        check("test7 shape: confirmation + summary replies",
+              len(ch_sends) == 2 and "attached" in ch_sends[0]
+              and "CHAINED ANSWER" in ch_sends[1], str([s[:40] for s in ch_sends]))
+
+        # real request + footer -> only the request reaches the agent
+        ChainBackend.CALLS.clear()
+        ch_sends.clear()
+        svcC9 = FakeSvcCmd()
+        svcC9.u.msgs.raws["m-b2"] = cmd_msg_raw(
+            "/resume 1\nwhat did we work on?\nSincerely,\n*Some Name*\n\n--\n\n"
+            "disclaimer line")
+        svcC9.u.msgs.threads["m-b2"] = "t-bg2"
+        dispatch.handle_message(svcC9, {"id": "m-b2"}, LABELS, {}, ChainBackend)
+        check("footer-free request reaches the agent clean",
+              ChainBackend.CALLS and "what did we work on?" in ChainBackend.CALLS[0][0]
+              and "disclaimer" not in ChainBackend.CALLS[0][0]
+              and "Sincerely" not in ChainBackend.CALLS[0][0],
+              str(ChainBackend.CALLS)[:200])
+
+        # regular (non-command) mail keeps its full footer
+        ChainBackend.CALLS.clear()
+        ch_sends.clear()
+        svcC10 = FakeSvcCmd()
+        svcC10.u.msgs.raws["m-b3"] = cmd_msg_raw(
+            "plain question\nSincerely,\nSome Name\n\n--\n\ndisclaimer line")
+        svcC10.u.msgs.threads["m-b3"] = "t-bg3"
+        dispatch.handle_message(svcC10, {"id": "m-b3"}, LABELS, {}, ChainBackend)
+        check("regular mail keeps its footer",
+              ChainBackend.CALLS and "disclaimer line" in ChainBackend.CALLS[0][0]
+              and "Sincerely" in ChainBackend.CALLS[0][0],
+              str(ChainBackend.CALLS)[:200])
+    finally:
+        core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfB, orig_sfB
+dispatch.SIGNATURE_SUFFIX = orig_sig
+core_gmail.send_reply = orig_send_b
+cmd_mod._listing_cache.clear()
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

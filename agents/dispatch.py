@@ -147,9 +147,10 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
         while cmd:
             commands.respond(cmd, cmd_args, ctx)
             body = parse.command_remainder(body)
-            # a mail-client signature below the request is noise for chained
-            # commands (config: signature_suffix); regular messages keep theirs
-            body = parse.strip_signature(body, SIGNATURE_SUFFIX)
+            # a mail-client footer below the request is noise for chained
+            # commands (config: signature_suffix + the RFC 3676 '--' rule);
+            # regular messages keep their footer
+            body = parse.strip_request_boilerplate(body, SIGNATURE_SUFFIX)
             cmd, cmd_args = parse.extract_command(body)
         if not body.strip() and ctx.implicit_request:
             # "/resume 3 -s" sugar: no explicit request in the email — run

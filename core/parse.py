@@ -145,3 +145,27 @@ def strip_signature(text, patterns):
             continue
         break
     return "\n".join(lines[:cut])
+
+
+def strip_request_boilerplate(text, patterns):
+    """Cut mail-client boilerplate from a chained-command request.
+
+    Two rules, in order:
+    1. RFC 3676: a standalone '--' line starts the boilerplate zone —
+       everything from that line on is dropped (legal disclaimers, footers).
+    2. The remaining trailing sign-off lines matching `patterns`
+       (see strip_signature) are dropped — this also covers clients that put
+       the signature ABOVE the '--' separator.
+
+    Applied only to the request below chained /command lines; regular message
+    bodies are never touched.
+    """
+    if not text:
+        return text or ""
+    lines = str(text).splitlines()
+    cut = len(lines)
+    for i, ln in enumerate(lines):
+        if ln.strip() == "--":
+            cut = i
+            break
+    return strip_signature("\n".join(lines[:cut]), patterns)
