@@ -2067,5 +2067,115 @@ core_gmail.send_reply = orig_send7
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog7, orig_ap7
 cmd_mod._listing_cache.clear()
 
+# ---------- command chaining ----------
+print("[command chaining]")
+
+check("remainder: command only", core_parse.command_remainder("/status") == "")
+check("remainder: request below", core_parse.command_remainder(
+    "/resume 14\n\nsummarize this") == "summarize this")
+check("remainder: blanks only", core_parse.command_remainder("/new\n\n\n") == "")
+check("remainder: none/empty", core_parse.command_remainder(None) == ""
+      and core_parse.command_remainder("") == "")
+
+class ChainBackend:
+    name = "opencode"
+    timeout = 5
+    supports_approvals = False
+    CALLS = []
+    @staticmethod
+    def new_session_id():
+        return "ses_" + os.urandom(6).hex()
+    @staticmethod
+    def list_sessions(limit=50):
+        return [{"id": "ses_chain1", "title": "chained session",
+                 "updated": 1797999237449, "directory": "/tmp/d"}]
+    @staticmethod
+    def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
+                  title=None, stop_event=None, session_out=None):
+        ChainBackend.CALLS.append((prompt, session_id, resume))
+        return "CHAINED ANSWER"
+
+ch_sends = []
+def capture_send8(svc, to, subject, body, thread_id, irt, refs, **kw):
+    ch_sends.append(body)
+    return {"id": "s"}
+orig_send8 = core_gmail.send_reply
+orig_prog8, orig_ap8 = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
+core_gmail.send_reply = capture_send8
+
+ch_seq = [0]
+def run_chain(body_text, thread):
+    ch_sends.clear()
+    ChainBackend.CALLS.clear()
+    ch_seq[0] += 1
+    mid = f"m-ch{ch_seq[0]}"
+    svcC4 = FakeSvcCmd()
+    svcC4.u.msgs.raws[mid] = cmd_msg_raw(body_text)
+    svcC4.u.msgs.threads[mid] = thread
+    ts = {}
+    with tempfile.TemporaryDirectory() as tdC:
+        orig_pfC, orig_sfC = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+        core_pending.PENDING_FILE = Path(tdC) / "pending.json"
+        core_sessions.SESSIONS_FILE = Path(tdC) / "sessions.json"
+        try:
+            dispatch.handle_message(svcC4, {"id": mid}, LABELS, ts, ChainBackend)
+        finally:
+            core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfC, orig_sfC
+    return list(ch_sends), ts, list(svcC4.u.msgs.labeled)
+
+# /resume + request: command answered, then the agent runs IN the resumed session
+sends, ts, labeled = run_chain("/resume 1\nsummarize what has been done", "t-ch1")
+check("chain: two replies", len(sends) == 2 and "attached" in sends[0]
+      and "CHAINED ANSWER" in sends[1], str([s[:60] for s in sends]))
+check("chain: agent ran in the resumed session",
+      ChainBackend.CALLS and ChainBackend.CALLS[0][1] == "ses_chain1"
+      and ChainBackend.CALLS[0][2] is True
+      and "summarize what has been done" in ChainBackend.CALLS[0][0],
+      str(ChainBackend.CALLS)[:200])
+check("chain: thread mapping is the resumed session",
+      core_sessions.session_info(ts.get("t-ch1", {}))["session_id"] == "ses_chain1",
+      str(ts))
+check("chain: marked processed once", labeled == [("m-ch1", "P")], str(labeled))
+
+# pure command: unchanged behavior
+sends, ts, labeled = run_chain("/status", "t-ch2")
+check("pure command: one reply, no agent run",
+      len(sends) == 1 and ChainBackend.CALLS == [] and labeled == [("m-ch2", "P")],
+      str([s[:40] for s in sends]) + str(ChainBackend.CALLS))
+check("pure command: no session created", ts == {}, str(ts))
+
+# chained commands: /opencode + /resume + question in one email
+sends, ts, labeled = run_chain("/opencode\n/resume 1\nwhat did we work on?", "t-ch3")
+check("chain: three replies in order",
+      len(sends) == 3 and "opencode sessions" in sends[0]
+      and "attached" in sends[1] and "CHAINED ANSWER" in sends[2],
+      str([s[:50] for s in sends]))
+check("chain: question ran in the resumed session",
+      ChainBackend.CALLS and ChainBackend.CALLS[0][1] == "ses_chain1"
+      and "what did we work on" in ChainBackend.CALLS[0][0],
+      str(ChainBackend.CALLS)[:200])
+
+# /new + request: fresh session for the chained question
+sends, ts, labeled = run_chain("/new\nhello there", "t-ch4")
+check("chain: /new then request in fresh session",
+      len(sends) == 2 and "detached" in sends[0]
+      and ChainBackend.CALLS
+      and ChainBackend.CALLS[0][1] == ts["t-ch4"]["session_id"]
+      and "hello there" in ChainBackend.CALLS[0][0],
+      str(ChainBackend.CALLS)[:200])
+
+# quoted text below the request never reaches the agent
+sends, ts, labeled = run_chain(
+    "/resume 1\nthe question\n\nOn Tue, Dec 23, 2026 at 1:00 AM agent wrote:\n> quoted junk",
+    "t-ch5")
+check("chain: quoted text excluded from prompt",
+      ChainBackend.CALLS and "the question" in ChainBackend.CALLS[0][0]
+      and "quoted junk" not in ChainBackend.CALLS[0][0],
+      str(ChainBackend.CALLS)[:200])
+
+core_gmail.send_reply = orig_send8
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog8, orig_ap8
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

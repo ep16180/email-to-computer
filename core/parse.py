@@ -97,3 +97,17 @@ def extract_command(text):
         return None, []
     args = (m.group(2) or "").strip()
     return m.group(1).lower(), (args.split() if args else [])
+
+
+def command_remainder(text):
+    """Everything after the first non-empty line (the request below a command).
+
+    Consistent with extract_command: it skips the same leading blank lines and
+    returns the rest of the body, stripped. '' when the command was the only
+    line. Used to chain "/resume 3" + a request in one email.
+    """
+    lines = str(text or "").splitlines()
+    idx = 0
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    return "\n".join(lines[idx + 1:]).strip()

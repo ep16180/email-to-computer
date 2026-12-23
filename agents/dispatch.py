@@ -134,16 +134,25 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
     thread_id = full["threadId"]
     log.info("handling %r from %s (thread %s)", subject, sender_addr, thread_id)
 
-    # reply commands (/status, /sessions, ...) are answered locally: no agent
-    # run, no quota. They never create sessions.
+    # Reply commands (/status, /sessions, ...) are answered locally. A
+    # leading /command line CHAINS with the text below it: every command line
+    # is answered in order, and a non-command remainder falls through to the
+    # agent flow below. Session mapping happens after the commands, so e.g.
+    # "/resume 3" + a question runs the question in session 3.
     cmd, cmd_args = parse.extract_command(body)
     if cmd:
         ctx = commands.CommandContext(svc, sender_addr, subject, thread_id,
                                       msg_id, msg_id_header, references,
                                       labels, thread_sessions, backend)
-        commands.respond(cmd, cmd_args, ctx)
-        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
-        return
+        while cmd:
+            commands.respond(cmd, cmd_args, ctx)
+            body = parse.command_remainder(body)
+            cmd, cmd_args = parse.extract_command(body)
+        if not body.strip():
+            # pure command: answered, nothing left for the agent
+            gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
+            return
+        # remainder becomes the request; fall through to the agent flow
 
     if thread_id not in thread_sessions:
         thread_sessions[thread_id] = sessions.new_entry(backend.new_session_id(),

@@ -405,6 +405,9 @@ def render_help(unknown=None):
         "/new              detach this thread; next email starts a fresh session",
         "/help             this help",
         "",
+        "Chain: command lines first, your request below — e.g.",
+        "'/resume 3' + 'summarize this session' in one email runs both.",
+        "",
         "Approvals: reply YES or NO to an approval email (also /yes, /no).",
     ]
     return _plain_block("help", lines), _page(

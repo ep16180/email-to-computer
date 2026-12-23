@@ -220,6 +220,22 @@ an approval wait is handled immediately by the approvals manager (it counts as `
 a gate is open, `/yes`, `/no` and `/stop` count as decisions; other `/`-commands fall
 through to the main loop.
 
+**Chaining commands with a request.** Command lines come first, then your request below
+them — both are processed in one email:
+
+```
+/resume 14
+
+summarize what has been done in this session
+```
+
+attaches the thread to session #14, answers the resume confirmation, then runs the request
+*in that session* — each command plus the agent's answer arrives as its own reply in the
+thread. Several command lines may be chained (`/opencode` + `/resume 3` + question works,
+because the listing is cached before the resume reads it). Quoted text below your request
+is ignored as usual, and a message with no non-command remainder behaves exactly like a
+plain command.
+
 **Resuming TUI sessions.** The opencode server's session store is global: sessions started
 directly in the opencode TUI — from any directory — can be continued over email.
 `/opencode` lists them (id, title, time, with a `← this thread` marker for whatever is
