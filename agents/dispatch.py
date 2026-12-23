@@ -151,6 +151,10 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
             # commands (config: signature_suffix); regular messages keep theirs
             body = parse.strip_signature(body, SIGNATURE_SUFFIX)
             cmd, cmd_args = parse.extract_command(body)
+        if not body.strip() and ctx.implicit_request:
+            # "/resume 3 -s" sugar: no explicit request in the email — run
+            # the implicit one the command asked for
+            body = ctx.implicit_request
         if not body.strip():
             # pure command: answered, nothing left for the agent
             gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])

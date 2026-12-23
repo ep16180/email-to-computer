@@ -401,7 +401,7 @@ def render_help(unknown=None):
         "/tail [n]         last n recorded events (default 10)",
         "/stop             request stop (between runs; immediate during approvals)",
         "/opencode [n]     list opencode server sessions (TUI + email), newest first",
-        "/resume <n|id>    attach this thread to an existing opencode session",
+        "/resume <n|id> [-s]  attach to an existing session (-s: auto-summarize)",
         "/new              detach this thread; next email starts a fresh session",
         "/help             this help",
         "",
@@ -456,7 +456,7 @@ def render_opencode_sessions(rows, attached=frozenset()):
         [(_pre("\n".join(lines), BODY_FG), BORDER)], _footer())
 
 
-def render_resume(target):
+def render_resume(target, note=None):
     lines = [
         f"thread attached to session {target['id']}",
         f"title:    {target.get('title') or '(untitled)'}",
@@ -468,6 +468,8 @@ def render_resume(target):
         "the session's original project directory is unchanged on disk.",
         "detach any time with /new.",
     ]
+    if note:
+        lines += ["", note]
     return _plain_block("resume", lines), _page(
         _header(None, "session attached"),
         [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())

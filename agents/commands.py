@@ -33,6 +33,10 @@ class CommandContext:
         self.labels = labels
         self.thread_sessions = thread_sessions
         self.backend = backend
+        # set by a command that implies a follow-up agent request (e.g.
+        # "/resume 3 -s"); dispatch runs it when the email has no explicit
+        # request below the command lines
+        self.implicit_request = None
 
 
 # ---------- handlers (each returns (plain, html) or None) ----------
@@ -140,22 +144,36 @@ def _opencode(ctx, args):
     return tui.render_opencode_sessions(rows, _attached_ids(ctx))
 
 
+SUMMARIZE_PROMPT = (
+    "Summarize what has been done in this session so far: the goal, the key "
+    "steps taken, results and decisions, and anything left unfinished. Be concise.")
+
+
 def _resume(ctx, args):
-    """/resume <n|ses_…> — attach this thread to an existing session."""
+    """/resume <n|ses_…> [-s] — attach this thread; -s auto-summarizes it."""
     lister = getattr(ctx.backend, "list_sessions", None) if ctx.backend else None
     if lister is None:
         backend = ctx.backend.name if ctx.backend else "?"
         return tui.render_plain_notice(
             f"/resume needs the opencode backend (current: {backend})")
-    if not args:
+    flags = [a for a in args if a.startswith("-")]
+    positional = [a for a in args if not a.startswith("-")]
+    unknown = [f for f in flags if f != "-s"]
+    if unknown:
         return tui.render_plain_notice(
-            "usage: /resume <n>  (n from /opencode)  or  /resume ses_… id")
+            f"unknown flag: {' '.join(unknown)} — "
+            "usage: /resume <n|ses_…> [-s]")
+    summarize = "-s" in flags
+    if not positional:
+        return tui.render_plain_notice(
+            "usage: /resume <n>  (n from /opencode)  or  /resume ses_… id  "
+            "[-s: auto-summarize after attaching]")
     try:
         rows = lister(LIST_LIMIT)
     except Exception as exc:
         return tui.render_plain_notice(f"could not list sessions: {exc}")
     by_id = {r["id"]: r for r in rows}
-    arg = args[0]
+    arg = positional[0]
     target = None
     if arg.startswith("ses_"):
         # validate against the listing: --session CREATES unknown ids, so a
@@ -192,9 +210,18 @@ def _resume(ctx, args):
     entry["session_id"] = target["id"]
     entry["status"] = "resumed"
     entry["updated"] = time.time()
-    return _commit_attach(
-        ctx, entry, lambda: tui.render_resume(target),
+    note = ("auto-summarize (-s): the summary follows as the next reply."
+            if summarize else None)
+    result = _commit_attach(
+        ctx, entry, lambda: tui.render_resume(target, note=note),
         f"thread {ctx.thread_id} attached to session {target['id']}")
+    if (summarize
+            and sessions.session_info(
+                ctx.thread_sessions.get(ctx.thread_id))["session_id"] == target["id"]):
+        # the attach committed: dispatch falls through to an agent run with
+        # this prompt (only when the email has no explicit request of its own)
+        ctx.implicit_request = SUMMARIZE_PROMPT
+    return result
 
 
 def _new(ctx, args):

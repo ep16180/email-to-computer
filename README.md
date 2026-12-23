@@ -211,7 +211,7 @@ URL-scheme change.
 | `/tail [n]` | last n recorded events (default 10) |
 | `/stop` | request stop of the current run (opencode backend) |
 | `/opencode [n]` | list the opencode server's sessions (TUI + email), newest first |
-| `/resume <n\|id>` | attach this thread to an existing opencode session |
+| `/resume <n\|id> [-s]` | attach this thread to an existing opencode session; `-s` auto-summarizes it right after (confirmation + summary replies) |
 | `/new` | detach this thread; next email starts a fresh session |
 | `/help` | the command list |
 
@@ -232,8 +232,11 @@ summarize what has been done in this session
 
 attaches the thread to session #14, answers the resume confirmation, then runs the request
 *in that session* — each command plus the agent's answer arrives as its own reply in the
-thread. Several command lines may be chained (`/opencode` + `/resume 3` + question works,
-because the listing is cached before the resume reads it). Quoted text below your request
+thread. `"/resume 14 -s"` is shorthand for attaching *and* asking for a summary: it replies
+with the confirmation and then an automatic "what has been done in this session" summary
+(an explicit request below the command always takes precedence over `-s`). Several command
+lines may be chained (`/opencode` + `/resume 3` + question works, because the listing is
+cached before the resume reads it). Quoted text below your request
 is ignored as usual, and a message with no non-command remainder behaves exactly like a
 plain command. If your mail client appends a signature to chained messages, list its lines
 in `signature_suffix` (config) — they're stripped from the request automatically; regular

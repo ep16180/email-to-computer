@@ -2219,5 +2219,102 @@ check("regular text: signature still read by the agent",
 dispatch.SIGNATURE_SUFFIX = orig_sig
 core_gmail.send_reply = orig_send_sig
 
+# ---------- /resume -s flag ----------
+print("[resume -s flag]")
+
+orig_send_s = core_gmail.send_reply
+core_gmail.send_reply = capture_send8
+with tempfile.TemporaryDirectory() as tdS:
+    orig_pfS, orig_sfS = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(tdS) / "pending.json"
+    core_sessions.SESSIONS_FILE = Path(tdS) / "sessions.json"
+    try:
+        # unit level: flag parsing + implicit-request contract
+        cmd_mod._listing_cache.clear()
+        FakeListBackend.CURRENT = rf_rows(2)
+        tsS = {}
+        ctxS = cmd_mod.CommandContext(None, "s@e.c", "sub", "t-sgS", "m", "<m>", "",
+                                      LABELS, tsS, backend=FakeListBackend)
+        cmd_mod._resume(ctxS, ["1", "-s"])
+        check("resume -s sets implicit request",
+              ctxS.implicit_request == cmd_mod.SUMMARIZE_PROMPT)
+        check("resume -s attaches",
+              core_sessions.session_info(tsS.get("t-sgS", {}))["session_id"]
+              == "ses_row0000", str(tsS))
+        tsS2 = {}
+        ctxS2 = cmd_mod.CommandContext(None, "s@e.c", "sub", "t-sgS2", "m", "<m>", "",
+                                       LABELS, tsS2, backend=FakeListBackend)
+        cmd_mod._resume(ctxS2, ["-s", "2"])
+        check("resume -s before the number",
+              ctxS2.implicit_request == cmd_mod.SUMMARIZE_PROMPT
+              and core_sessions.session_info(tsS2.get("t-sgS2", {}))["session_id"]
+              == "ses_row0001", str(tsS2))
+        ctxS3 = cmd_mod.CommandContext(None, "s@e.c", "sub", "t-sgS3", "m", "<m>", "",
+                                       LABELS, {}, backend=FakeListBackend)
+        r3 = cmd_mod._resume(ctxS3, ["1", "-x"])
+        check("resume unknown flag rejected", "unknown flag" in r3[0], r3[0][:100])
+        r3b = cmd_mod._resume(ctxS3, ["-s"])
+        check("resume flag without target -> usage", "usage" in r3b[0], r3b[0][:100])
+        cmd_mod._listing_cache.clear()
+        tsS4 = {}
+        ctxS4 = cmd_mod.CommandContext(None, "s@e.c", "sub", "t-sgS4", "m", "<m>", "",
+                                       LABELS, tsS4, backend=FakeListBackend)
+        cmd_mod._resume(ctxS4, ["99", "-s"])
+        check("resume -s on failed attach: no implicit", ctxS4.implicit_request is None)
+        p_rs2, _ = tui_mod.render_resume({"id": "ses_x", "title": "T", "updated": 0,
+                                          "directory": "/d"}, note="auto-summarize (-s)")
+        check("resume note rendered", "auto-summarize" in p_rs2)
+
+        # dispatch: -s alone runs the summary in the attached session
+        cmd_mod._listing_cache.clear()
+        ChainBackend.CALLS.clear()
+        ch_sends.clear()
+        svcC5 = FakeSvcCmd()
+        svcC5.u.msgs.raws["m-s"] = cmd_msg_raw("/resume 1 -s")
+        svcC5.u.msgs.threads["m-s"] = "t-sgS5"
+        tsS5 = {}
+        dispatch.handle_message(svcC5, {"id": "m-s"}, LABELS, tsS5, ChainBackend)
+        check("-s: attach confirmation + summary replies",
+              len(ch_sends) == 2 and "attached" in ch_sends[0]
+              and "CHAINED ANSWER" in ch_sends[1], str([s[:50] for s in ch_sends]))
+        check("-s: summary prompt ran in the attached session",
+              ChainBackend.CALLS and ChainBackend.CALLS[0][1] == "ses_chain1"
+              and cmd_mod.SUMMARIZE_PROMPT in ChainBackend.CALLS[0][0],
+              str(ChainBackend.CALLS)[:200])
+        check("-s: confirmation mentions the summary",
+              "auto-summarize" in ch_sends[0], ch_sends[0][:200])
+
+        # explicit request wins over -s
+        ch_sends.clear()
+        ChainBackend.CALLS.clear()
+        svcC6 = FakeSvcCmd()
+        svcC6.u.msgs.raws["m-s2"] = cmd_msg_raw("/resume 1 -s\nthe real question")
+        svcC6.u.msgs.threads["m-s2"] = "t-sgS6"
+        tsS6 = {}
+        dispatch.handle_message(svcC6, {"id": "m-s2"}, LABELS, tsS6, ChainBackend)
+        check("explicit request wins over -s",
+              ChainBackend.CALLS and "the real question" in ChainBackend.CALLS[0][0]
+              and cmd_mod.SUMMARIZE_PROMPT not in ChainBackend.CALLS[0][0],
+              str(ChainBackend.CALLS)[:200])
+
+        # -s + signature-only remainder: signature does not count as explicit
+        ch_sends.clear()
+        ChainBackend.CALLS.clear()
+        svcC7 = FakeSvcCmd()
+        svcC7.u.msgs.raws["m-s3"] = cmd_msg_raw("/resume 1 -s\n\nSincerely,\nSome Name")
+        svcC7.u.msgs.threads["m-s3"] = "t-sgS7"
+        dispatch.SIGNATURE_SUFFIX = ["Sincerely,", "Some Name"]
+        try:
+            dispatch.handle_message(svcC7, {"id": "m-s3"}, LABELS, {}, ChainBackend)
+        finally:
+            dispatch.SIGNATURE_SUFFIX = orig_sig
+        check("-s + signature-only: summary still runs",
+              ChainBackend.CALLS and cmd_mod.SUMMARIZE_PROMPT in ChainBackend.CALLS[0][0],
+              str(ChainBackend.CALLS)[:200])
+    finally:
+        core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfS, orig_sfS
+core_gmail.send_reply = orig_send_s
+cmd_mod._listing_cache.clear()
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
