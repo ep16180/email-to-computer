@@ -1738,5 +1738,168 @@ with tempfile.TemporaryDirectory() as td:
     mgr2.cleanup()
 agent_approvals.UI_LABELS = orig_ap_ui2
 
+# ---------- session access: /opencode /resume /new ----------
+print("[session access commands]")
+
+fake_oc_list = Path(fake_dir) / "fake-opencode-list"
+fake_oc_list.write_text("""#!/usr/bin/env python3
+import json, sys
+args = sys.argv
+if len(args) > 2 and args[1] == "session" and args[2] == "list":
+    n = 50
+    if "-n" in args:
+        n = int(args[args.index("-n") + 1])
+    rows = [{"id": "ses_%022d" % i, "title": "session %d" % i,
+             "updated": 1797999237449 - i, "directory": "/tmp/proj"}
+            for i in range(min(n, 5))]
+    print(json.dumps(rows))
+    sys.exit(0)
+print("[]")
+""")
+fake_oc_list.chmod(0o755)
+fake_oc_fail = Path(fake_dir) / "fake-opencode-fail"
+fake_oc_fail.write_text("#!/usr/bin/env python3\nimport sys\n"
+                        "print('boom', file=sys.stderr)\nsys.exit(1)\n")
+fake_oc_fail.chmod(0o755)
+
+orig_bin_l, orig_cwd_l = opencode.OPENCODE_BIN, opencode.AGENT_CWD
+opencode.OPENCODE_BIN, opencode.AGENT_CWD = str(fake_oc_list), fake_dir
+rows_l = opencode.list_sessions(5)
+check("list_sessions parses json", len(rows_l) == 5
+      and rows_l[0]["id"].startswith("ses_") and rows_l[0]["title"] == "session 0",
+      str(rows_l[:1]))
+opencode.OPENCODE_BIN = str(fake_oc_fail)
+try:
+    opencode.list_sessions(5)
+    check("list_sessions cli failure raises", False)
+except RuntimeError:
+    check("list_sessions cli failure raises", True)
+opencode.OPENCODE_BIN, opencode.AGENT_CWD = orig_bin_l, orig_cwd_l
+
+# renderers
+p_o2, h_o2 = tui_mod.render_opencode_sessions(
+    [{"id": "ses_aaaa", "title": "T", "updated": 1797999237449, "directory": "/d"}],
+    {"ses_aaaa"})
+check("opencode sessions render", "T" in p_o2 and "this thread" in p_o2)
+check("opencode sessions html", "<pre" in h_o2)
+check("opencode sessions empty", "no opencode sessions" in
+      tui_mod.render_opencode_sessions([])[0])
+p_r2, h_r2 = tui_mod.render_resume(
+    {"id": "ses_x", "title": "T", "updated": 0, "directory": "/d"})
+check("resume render", "attached" in p_r2 and "ses_x" in p_r2)
+p_n2, _ = tui_mod.render_new("old-sess", "ses_new")
+check("new render", "detached" in p_n2 and "ses_new" in p_n2)
+check("notice render", "hello notice" in tui_mod.render_plain_notice("hello notice")[0])
+p_h3, _ = tui_mod.render_help()
+check("help lists new commands",
+      all(c in p_h3 for c in ("/resume", "/opencode", "/new")), p_h3[:200])
+check("_when today", tui_mod._when(time.time() * 1000) != "?")
+check("_when zero", tui_mod._when(0) == "?")
+
+# commands through dispatch with a session-listing backend
+class SessionAccessBackend:
+    name = "opencode"
+    timeout = 5
+    supports_approvals = False
+    SESSIONS = [
+        {"id": "ses_tui_one0000000000001", "title": "Zen garden",
+         "updated": 0, "directory": "/tmp/a"},
+        {"id": "ses_tui_two0000000000002", "title": "TUI work",
+         "updated": 1797999237449, "directory": "/tmp/b"},
+        {"id": "ses_attached", "title": "My thread session",
+         "updated": 0, "directory": "/tmp/c"},
+    ]
+    @staticmethod
+    def new_session_id():
+        return "ses_fresh" + os.urandom(4).hex()
+    @staticmethod
+    def list_sessions(limit=50):
+        return SessionAccessBackend.SESSIONS[:limit]
+
+sa_sends = []
+def capture_send6(svc, to, subject, body, thread_id, irt, refs, **kw):
+    sa_sends.append(body)
+    return {"id": "s"}
+orig_send6 = core_gmail.send_reply
+orig_prog6, orig_ap6 = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
+core_gmail.send_reply = capture_send6
+sa_seq = [0]
+
+def run_sa_cmd(body, thread, ts, backend=None):
+    sa_sends.clear()
+    sa_seq[0] += 1
+    mid = f"m-sa{sa_seq[0]}"
+    svcC2 = FakeSvcCmd()
+    svcC2.u.msgs.raws[mid] = cmd_msg_raw(body)
+    svcC2.u.msgs.threads[mid] = thread
+    dispatch.handle_message(svcC2, {"id": mid}, LABELS, ts,
+                            backend or SessionAccessBackend)
+    return sa_sends[0] if sa_sends else ""
+
+with tempfile.TemporaryDirectory() as tdSA:
+    orig_pf6, orig_sf6 = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(tdSA) / "pending.json"
+    core_sessions.SESSIONS_FILE = Path(tdSA) / "sessions.json"
+    try:
+        tsA = {"t-a1": core_sessions.new_entry("ses_attached", "my thread")}
+        r = run_sa_cmd("/opencode", "t-a1", tsA)
+        check("opencode lists sessions", "Zen garden" in r and "TUI work" in r, r[:150])
+        check("opencode marks attached thread", "this thread" in r, r[:250])
+
+        r = run_sa_cmd("/resume 2", "t-a1", tsA)
+        check("resume by number attaches",
+              core_sessions.session_info(tsA["t-a1"])["session_id"]
+              == "ses_tui_two0000000000002" and "attached" in r, r[:150])
+
+        r = run_sa_cmd("/resume ses_tui_one0000000000001", "t-a1", tsA)
+        check("resume by id attaches",
+              core_sessions.session_info(tsA["t-a1"])["session_id"]
+              == "ses_tui_one0000000000001", r[:150])
+
+        check("resume bad number", "no session #99" in
+              run_sa_cmd("/resume 99", "t-a1", tsA))
+        check("resume unknown id", "not found" in
+              run_sa_cmd("/resume ses_unknown", "t-a1", tsA))
+        check("resume no args", "usage" in run_sa_cmd("/resume", "t-a1", tsA))
+        check("resume bogus", "unknown target" in
+              run_sa_cmd("/resume bogus", "t-a1", tsA))
+
+        r = run_sa_cmd("/new", "t-a1", tsA)
+        sid_new = core_sessions.session_info(tsA["t-a1"])["session_id"]
+        check("new detaches", sid_new.startswith("ses_fresh") and "detached" in r,
+              r[:150])
+
+        # next email after /new resumes the fresh session (no re-create)
+        calls6 = []
+        class ResumeCheckBackend(SessionAccessBackend):
+            @staticmethod
+            def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
+                          title=None, stop_event=None, session_out=None):
+                calls6.append((session_id, resume))
+                return "CONTINUATION"
+        run_sa_cmd("continue the work", "t-a1", tsA, ResumeCheckBackend)
+        check("next email resumes attached session",
+              calls6 and calls6[0] == (sid_new, True), str(calls6))
+
+        # resume-by-number then continue that exact session
+        run_sa_cmd("/resume 1", "t-a1", tsA)
+        calls6.clear()
+        run_sa_cmd("back to the tui session", "t-a1", tsA, ResumeCheckBackend)
+        check("resume then continue", calls6 == [("ses_tui_one0000000000001", True)],
+              str(calls6))
+
+        # qwen backend has no session store: polite notice, no crash
+        r = run_sa_cmd("/opencode", "t-a1", tsA, qwen)
+        check("opencode cmd needs opencode backend",
+              "needs the opencode backend" in r, r[:150])
+        r = run_sa_cmd("/resume 1", "t-a1", tsA, qwen)
+        check("resume needs opencode backend",
+              "needs the opencode backend" in r, r[:150])
+    finally:
+        core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pf6, orig_sf6
+core_gmail.send_reply = orig_send6
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog6, orig_ap6
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

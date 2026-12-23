@@ -49,6 +49,44 @@ def session_title(title):
     return (" ".join(str(title or "").split()) or "email-agent")[:80]
 
 
+def list_sessions(limit=50):
+    """Discover opencode's own sessions via the CLI (newest first).
+
+    Includes sessions started directly in the opencode TUI from ANY
+    directory — the server-side session store is global, so the daemon can
+    attach an email thread to one of them with --session. Returns
+    [{id, title, updated(ms), directory}]; raises on CLI failure.
+    """
+    args = [OPENCODE_BIN, "session", "list", "--format", "json",
+            "-n", str(max(1, int(limit)))]
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=30,
+                          cwd=AGENT_CWD)
+    if proc.returncode != 0:
+        raise RuntimeError("opencode session list failed: "
+                           f"{proc.stderr.strip()[:200]}")
+    try:
+        data = json.loads(proc.stdout or "[]")
+    except ValueError:
+        raise RuntimeError("opencode session list: unparseable output "
+                           f"{proc.stdout.strip()[:200]!r}")
+    out = []
+    for s in data if isinstance(data, list) else []:
+        if not isinstance(s, dict):
+            continue
+        sid = str(s.get("id") or "")
+        if not sid:
+            continue
+        try:
+            updated = int(s.get("updated") or 0)
+        except (TypeError, ValueError):
+            updated = 0
+        out.append({"id": sid,
+                    "title": " ".join(str(s.get("title") or "").split())[:80],
+                    "updated": updated,
+                    "directory": str(s.get("directory") or "")})
+    return out
+
+
 def build_args(session_id, attachments=(), title=None):
     base = [OPENCODE_BIN, "run", "--format", "json",
             "--session", session_id, "--title", session_title(title)]

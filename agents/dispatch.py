@@ -140,7 +140,7 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
     if cmd:
         ctx = commands.CommandContext(svc, sender_addr, subject, thread_id,
                                       msg_id, msg_id_header, references,
-                                      labels, thread_sessions)
+                                      labels, thread_sessions, backend)
         commands.respond(cmd, cmd_args, ctx)
         gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
         return

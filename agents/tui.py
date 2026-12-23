@@ -400,12 +400,82 @@ def render_help(unknown=None):
         "/open <n>         details for session #n from /sessions",
         "/tail [n]         last n recorded events (default 10)",
         "/stop             request stop (between runs; immediate during approvals)",
+        "/opencode [n]     list opencode server sessions (TUI + email), newest first",
+        "/resume <n|id>    attach this thread to an existing opencode session",
+        "/new              detach this thread; next email starts a fresh session",
         "/help             this help",
         "",
         "Approvals: reply YES or NO to an approval email (also /yes, /no).",
     ]
     return _plain_block("help", lines), _page(
         _header(None, "help"), [(_pre("\n".join(lines), BODY_FG), BORDER)], _footer())
+
+
+def _when(ts_ms):
+    """'HH:MM:SS' for today, 'MM/DD HH:MM' otherwise; '?' when unknown."""
+    if not ts_ms:
+        return "?"
+    dt = datetime.fromtimestamp(ts_ms / 1000.0)
+    if dt.date() == datetime.now().date():
+        return dt.strftime("%H:%M:%S")
+    return dt.strftime("%m/%d %H:%M")
+
+
+def render_plain_notice(text):
+    """Small plain+HTML notice (command feedback that isn't a full screen)."""
+    lines = [str(text)]
+    return _plain_block("notice", lines), _page(
+        _header(None, "notice"), [(_pre("\n".join(lines), BODY_FG), BORDER)],
+        _footer())
+
+
+def render_opencode_sessions(rows, attached=frozenset()):
+    """rows: [{id, title, updated(ms), directory}] newest first."""
+    if not rows:
+        lines = ["(no opencode sessions found)"]
+        return _plain_block("opencode sessions", lines), _page(
+            _header(None, "opencode sessions"),
+            [(_pre("\n".join(lines), BODY_FG), BORDER)], _footer())
+    lines = []
+    for n, r in enumerate(rows, 1):
+        mark = "  <- this thread" if r["id"] in attached else ""
+        title = _trunc(r.get("title") or "(untitled)", 44)
+        lines.append(f"{n:>2}. {_short_id(r['id'])}  {_when(r.get('updated'))}"
+                     f"  {title}{mark}")
+    lines.append("")
+    lines.append("resume one:  /resume <n>   (or /resume ses_… id)")
+    lines.append("detach:      /new")
+    return _plain_block("opencode sessions", lines), _page(
+        _header(None, f"{len(rows)} opencode session(s)"),
+        [(_pre("\n".join(lines), BODY_FG), BORDER)], _footer())
+
+
+def render_resume(target):
+    lines = [
+        f"thread attached to session {target['id']}",
+        f"title:    {target.get('title') or '(untitled)'}",
+        f"updated:  {_when(target.get('updated'))}",
+        f"original directory: {target.get('directory') or '?'}",
+        "",
+        "the next email in this thread continues that conversation.",
+        "note: agent runs use the email workspace as working directory;",
+        "the session's original project directory is unchanged on disk.",
+        "detach any time with /new.",
+    ]
+    return _plain_block("resume", lines), _page(
+        _header(None, "session attached"),
+        [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())
+
+
+def render_new(old, fresh):
+    lines = [
+        f"thread detached from {old}",
+        f"new session: {fresh}",
+        "the next email in this thread starts a fresh conversation.",
+    ]
+    return _plain_block("new session", lines), _page(
+        _header(None, "new session"),
+        [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())
 
 
 # ---------- plain-text helpers ----------
