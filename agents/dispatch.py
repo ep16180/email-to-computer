@@ -20,6 +20,9 @@ A backend module exposes:
         session_out: dict; the backend records the session id it ACTUALLY used
         (a fresh-session fallback differs from the one passed in). dispatch
         persists a changed id so later emails resume the live session.
+    Optional session-management API (opencode only):
+    list_sessions(limit) -> [{id, title, updated, directory}]
+    delete_session(session_id) -> None   (raises on failure)
 
 Event kinds passed to on_event: "text" (str), "tool" ({name, input}),
 "tool_result" ({name, output, exit, status}), "step" ({tokens, cost, reason}),

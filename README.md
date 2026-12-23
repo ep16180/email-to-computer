@@ -212,6 +212,7 @@ URL-scheme change.
 | `/stop` | request stop of the current run (opencode backend) |
 | `/opencode [n]` | list the opencode server's sessions (TUI + email), newest first |
 | `/resume <n\|id> [-s]` | attach this thread to an existing opencode session; `-s` auto-summarizes it right after (confirmation + summary replies) |
+| `/delete <n\|id>` | permanently delete an opencode session (and its child sessions); Gmail threads attached to it are detached |
 | `/new` | detach this thread; next email starts a fresh session |
 | `/help` | the command list |
 
@@ -254,10 +255,13 @@ directly in the opencode TUI — from any directory — can be continued over em
 `/opencode` lists them (id, title, time, with a `← this thread` marker for whatever is
 already attached); `/resume <n>` or `/resume ses_…` attaches this Gmail thread to one, and
 every later email in the thread continues that conversation (`opencode run --session`).
-`/new` detaches back to a fresh session. Resumed runs use the email workspace as working
-directory; the session's original project directory on disk is unchanged. Resume ids are
-validated against the live listing (an unknown id is rejected — `--session` would silently
-create it). Requires the opencode backend.
+`/delete <n>` or `/delete ses_…` permanently deletes one (and its child sessions) from the
+opencode server, detaching any Gmail threads that pointed at it so their next email starts
+fresh. Number targets use the same listing the user last saw, so a reorder between commands
+cannot delete the wrong session. `/new` detaches back to a fresh session. Resumed runs use
+the email workspace as working directory; the session's original project directory on disk
+is unchanged. Resume/delete ids are validated against the live listing (an unknown id is
+rejected — `--session` would silently create it). Requires the opencode backend.
 
 Run state (`/status`, `/tail`, digests) is in-memory: rebuilt per run, lost on daemon
 restart — the mailbox stays the source of truth.

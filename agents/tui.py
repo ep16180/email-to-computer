@@ -402,6 +402,7 @@ def render_help(unknown=None):
         "/stop             request stop (between runs; immediate during approvals)",
         "/opencode [n]     list opencode server sessions (TUI + email), newest first",
         "/resume <n|id> [-s]  attach to an existing session (-s: auto-summarize)",
+        "/delete <n|id>    delete an opencode session (and its child sessions)",
         "/new              detach this thread; next email starts a fresh session",
         "/help             this help",
         "",
@@ -450,6 +451,7 @@ def render_opencode_sessions(rows, attached=frozenset()):
                      f"  {title}{mark}")
     lines.append("")
     lines.append("resume one:  /resume <n>   (or /resume ses_… id)")
+    lines.append("delete one:  /delete <n>   (or /delete ses_… id)")
     lines.append("detach:      /new")
     return _plain_block("opencode sessions", lines), _page(
         _header(None, f"{len(rows)} opencode session(s)"),
@@ -472,6 +474,25 @@ def render_resume(target, note=None):
         lines += ["", note]
     return _plain_block("resume", lines), _page(
         _header(None, "session attached"),
+        [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())
+
+
+def render_delete(target, detached=0):
+    lines = [
+        f"session deleted: {target['id']}",
+        f"title:     {target.get('title') or '(untitled)'}",
+        f"updated:   {_when(target.get('updated'))}",
+        f"directory: {target.get('directory') or '?'}",
+        "",
+        "its history and child sessions were permanently removed on the opencode server.",
+    ]
+    if detached:
+        lines.append(f"detached {detached} Gmail thread mapping(s) — their next email "
+                     "starts a fresh session.")
+    else:
+        lines.append("no Gmail thread was attached to it.")
+    return _plain_block("delete", lines), _page(
+        _header(None, "session deleted"),
         [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())
 
 

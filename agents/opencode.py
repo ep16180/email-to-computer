@@ -8,6 +8,7 @@ afterwards).
 """
 import json
 import logging
+import re
 import secrets
 import shutil
 import subprocess
@@ -85,6 +86,26 @@ def list_sessions(limit=50):
                     "updated": updated,
                     "directory": str(s.get("directory") or "")})
     return out
+
+
+_SESSION_ID_RE = re.compile(r"ses_[A-Za-z0-9_-]{1,128}")
+
+
+def delete_session(session_id):
+    """Permanently delete an opencode session (and its child sessions).
+
+    The id is re-validated and passed as a single argv element (never a
+    shell); raises RuntimeError on an invalid id or CLI failure.
+    """
+    sid = str(session_id or "")
+    if not _SESSION_ID_RE.fullmatch(sid):
+        raise RuntimeError(f"invalid session id: {sid[:80]!r}")
+    proc = subprocess.run([OPENCODE_BIN, "session", "delete", sid],
+                          capture_output=True, text=True, timeout=30,
+                          cwd=AGENT_CWD)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:200]
+        raise RuntimeError(f"opencode session delete failed: {detail}")
 
 
 def build_args(session_id, attachments=(), title=None):

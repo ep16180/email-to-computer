@@ -2398,5 +2398,223 @@ dispatch.SIGNATURE_SUFFIX = orig_sig
 core_gmail.send_reply = orig_send_b
 cmd_mod._listing_cache.clear()
 
+# ---------- /delete session command ----------
+print("[delete session command]")
+
+# backend: fixed argv, validated id, failures surface
+with tempfile.TemporaryDirectory() as tdD:
+    fake_del = Path(tdD) / "fake-opencode-delete"
+    fake_del.write_text("""#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+if len(args) != 3 or args[0] != "session" or args[1] != "delete":
+    print("bad argv", file=sys.stderr)
+    sys.exit(2)
+sid = args[2]
+if not sid.startswith("ses_"):
+    print("bad id", file=sys.stderr)
+    sys.exit(3)
+if sid == "ses_nope":
+    print("no such session", file=sys.stderr)
+    sys.exit(1)
+print("deleted " + sid)
+""")
+    fake_del.chmod(0o755)
+    orig_bin_d, orig_cwd_d = opencode.OPENCODE_BIN, opencode.AGENT_CWD
+    opencode.OPENCODE_BIN, opencode.AGENT_CWD = str(fake_del), tdD
+    try:
+        ok = True
+        try:
+            opencode.delete_session("ses_good123")
+        except Exception:
+            ok = False
+        check("delete_session fixed argv ok", ok)
+        bad_rejected = 0
+        for bad in ("", "ses_", "no_prefix", "ses_ok; rm -rf /", "-x", "ses_ok\n"):
+            try:
+                opencode.delete_session(bad)
+            except RuntimeError:
+                bad_rejected += 1
+        check("delete_session rejects invalid ids", bad_rejected == 6,
+              str(bad_rejected))
+        try:
+            opencode.delete_session("ses_nope")
+            check("delete_session cli failure raises", False)
+        except RuntimeError as exc:
+            check("delete_session cli failure raises", "no such session" in str(exc),
+                  str(exc)[:120])
+    finally:
+        opencode.OPENCODE_BIN, opencode.AGENT_CWD = orig_bin_d, orig_cwd_d
+
+# renderers + help
+check("help lists /delete", "/delete" in tui_mod.render_help()[0])
+check("opencode list hints /delete",
+      "/delete" in tui_mod.render_opencode_sessions(
+          [{"id": "ses_a", "title": "T", "updated": 0, "directory": "/d"}])[0])
+p_del, h_del = tui_mod.render_delete(
+    {"id": "ses_del0", "title": "T", "updated": 0, "directory": "/d"}, detached=2)
+check("delete render mentions detach", "ses_del0" in p_del and "detached 2" in p_del
+      and "<pre" in h_del, p_del[:200])
+check("delete render no threads", "no Gmail thread was attached" in
+      tui_mod.render_delete({"id": "ses_d", "title": "T", "updated": 0,
+                             "directory": "/d"})[0])
+
+del_sends = []
+def capture_send_del(svc, to, subject, body, thread_id, irt, refs, **kw):
+    del_sends.append(body)
+    return {"id": "s"}
+orig_send_del = core_gmail.send_reply
+core_gmail.send_reply = capture_send_del
+orig_prog_del, orig_ap_del = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
+
+class DeleteBackend:
+    name = "opencode"
+    timeout = 5
+    supports_approvals = False
+    SESSIONS = []
+    DELETED = []
+    FAIL = False
+    @staticmethod
+    def new_session_id():
+        return "ses_freshdel"
+    @staticmethod
+    def list_sessions(limit=50):
+        return [dict(r) for r in DeleteBackend.SESSIONS[:limit]]
+    @staticmethod
+    def delete_session(sid):
+        if DeleteBackend.FAIL:
+            raise RuntimeError("boom")
+        DeleteBackend.DELETED.append(sid)
+
+del_seq = [0]
+def run_del_cmd(body, thread, ts, backend=None):
+    del_sends.clear()
+    del_seq[0] += 1
+    mid = f"m-del{del_seq[0]}"
+    svcD = FakeSvcCmd()
+    svcD.u.msgs.raws[mid] = cmd_msg_raw(body)
+    svcD.u.msgs.threads[mid] = thread
+    dispatch.handle_message(svcD, {"id": mid}, LABELS, ts,
+                            backend or DeleteBackend)
+    return del_sends[0] if del_sends else ""
+
+del_rows = [
+    {"id": "ses_del_a", "title": "Session A", "updated": 1797999237449,
+     "directory": "/tmp/a"},
+    {"id": "ses_del_b", "title": "Session B", "updated": 1797999237448,
+     "directory": "/tmp/b"},
+    {"id": "ses_del_c", "title": "Session C", "updated": 1797999237447,
+     "directory": "/tmp/c"},
+]
+
+with tempfile.TemporaryDirectory() as tdDC:
+    orig_pfD, orig_sfD = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(tdDC) / "pending.json"
+    core_sessions.SESSIONS_FILE = Path(tdDC) / "sessions.json"
+    try:
+        cmd_mod._listing_cache.clear()
+        DeleteBackend.SESSIONS = [dict(r) for r in del_rows]
+        DeleteBackend.DELETED = []
+        DeleteBackend.FAIL = False
+
+        # usage / flag rejection: nothing deleted
+        tsU = {}
+        check("delete no args -> usage", "usage" in run_del_cmd("/delete", "t-du", tsU))
+        check("delete flag rejected -> usage",
+              "usage" in run_del_cmd("/delete -x", "t-du", tsU))
+        check("delete two args -> usage",
+              "usage" in run_del_cmd("/delete 1 2", "t-du", tsU))
+        check("delete rejects junk", "unknown target" in
+              run_del_cmd("/delete bogus", "t-du", tsU))
+        check("delete rejects out-of-range", "no session #99" in
+              run_del_cmd("/delete 99", "t-du", tsU))
+        check("delete rejects unknown id", "not found" in
+              run_del_cmd("/delete ses_nope", "t-du", tsU))
+        check("rejected deletes call backend zero times",
+              DeleteBackend.DELETED == [], str(DeleteBackend.DELETED))
+
+        # by id: detaches every thread mapped to it, keeps unrelated mappings
+        tsD = {
+            "t-x": core_sessions.new_entry("ses_del_a", "thread x"),
+            "t-y": core_sessions.new_entry("ses_del_a", "thread y"),
+            "t-z": core_sessions.new_entry("ses_other", "thread z"),
+        }
+        core_sessions.save_sessions(tsD)
+        r = run_del_cmd("/delete ses_del_a", "t-x", tsD)
+        saved = json.loads(core_sessions.SESSIONS_FILE.read_text())
+        check("delete by id calls backend",
+              DeleteBackend.DELETED == ["ses_del_a"], str(DeleteBackend.DELETED))
+        check("delete reply names session + detaches",
+              "ses_del_a" in r and "detached 2" in r and "Session A" in r, r[:200])
+        check("delete detaches mapped threads only",
+              "t-x" not in tsD and "t-y" not in tsD and "t-z" in tsD
+              and "t-x" not in saved and "t-y" not in saved and "t-z" in saved,
+              str(list(tsD)))
+
+        # number target binds to the listing the user saw (snapshot), then
+        # validates against the fresh listing
+        DeleteBackend.DELETED = []
+        DeleteBackend.SESSIONS = [dict(r) for r in del_rows]
+        tsN = {}
+        cmd_mod._listing_cache.clear()
+        run_del_cmd("/opencode", "t-n", tsN)
+        DeleteBackend.SESSIONS = [dict(del_rows[2]), dict(del_rows[1]),
+                                  dict(del_rows[0])]  # reordered
+        r = run_del_cmd("/delete 2", "t-n", tsN)
+        check("delete number uses snapshot binding",
+              DeleteBackend.DELETED == ["ses_del_b"] and "ses_del_b" in r,
+              f"{DeleteBackend.DELETED} {r[:120]}")
+
+        # snapshot target gone from the live listing -> refuse, no delete
+        DeleteBackend.DELETED = []
+        DeleteBackend.SESSIONS = [dict(r) for r in del_rows]
+        tsS = {}
+        cmd_mod._listing_cache.clear()
+        run_del_cmd("/opencode", "t-s", tsS)
+        DeleteBackend.SESSIONS = [dict(del_rows[0]), dict(del_rows[2])]
+        r = run_del_cmd("/delete 2", "t-s", tsS)
+        check("delete stale snapshot target refused",
+              DeleteBackend.DELETED == [] and "no longer listed" in r,
+              f"{DeleteBackend.DELETED} {r[:120]}")
+
+        # chained deletes share the same snapshot numbering
+        DeleteBackend.DELETED = []
+        DeleteBackend.SESSIONS = [dict(r) for r in del_rows]
+        tsCh = {}
+        cmd_mod._listing_cache.clear()
+        run_del_cmd("/opencode", "t-c", tsCh)
+        del_sends.clear()
+        del_seq[0] += 1
+        midCh = f"m-del{del_seq[0]}"
+        svcCh = FakeSvcCmd()
+        svcCh.u.msgs.raws[midCh] = cmd_msg_raw("/delete 1\n/delete 2")
+        svcCh.u.msgs.threads[midCh] = "t-c"
+        dispatch.handle_message(svcCh, {"id": midCh}, LABELS, tsCh, DeleteBackend)
+        check("chained deletes use snapshot numbers",
+              DeleteBackend.DELETED == ["ses_del_a", "ses_del_b"]
+              and len(del_sends) == 2, str(DeleteBackend.DELETED))
+
+        # backend failure: notice, mappings untouched
+        DeleteBackend.DELETED = []
+        DeleteBackend.FAIL = True
+        tsF = {"t-f": core_sessions.new_entry("ses_del_a", "keep me")}
+        r = run_del_cmd("/delete 1", "t-f", tsF)
+        DeleteBackend.FAIL = False
+        check("delete backend failure reported",
+              "could not delete" in r and "boom" in r, r[:200])
+        check("delete failure leaves mapping intact",
+              tsF["t-f"]["session_id"] == "ses_del_a")
+
+        # qwen backend (no delete support) -> polite notice
+        r = run_del_cmd("/delete 1", "t-q", {}, qwen)
+        check("delete needs opencode backend",
+              "needs the opencode backend" in r, r[:150])
+    finally:
+        core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfD, orig_sfD
+core_gmail.send_reply = orig_send_del
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog_del, orig_ap_del
+cmd_mod._listing_cache.clear()
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

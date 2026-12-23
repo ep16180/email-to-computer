@@ -1,5 +1,5 @@
 """Reply commands: /status /sessions /open <n> /tail [n] /stop /opencode
-/resume <n|id> /new /help.
+/resume <n|id> /delete <n|id> /new /help.
 
 Commands are answered locally by the daemon — no agent run, no quota. They
 are handled by the main poll loop, so while a run is executing a command
@@ -224,6 +224,80 @@ def _resume(ctx, args):
     return result
 
 
+def _delete(ctx, args):
+    """/delete <n|ses_…> — permanently delete an opencode session."""
+    lister = getattr(ctx.backend, "list_sessions", None) if ctx.backend else None
+    deleter = getattr(ctx.backend, "delete_session", None) if ctx.backend else None
+    if lister is None or deleter is None:
+        backend = ctx.backend.name if ctx.backend else "?"
+        return tui.render_plain_notice(
+            f"/delete needs the opencode backend (current: {backend})")
+    if len(args) != 1 or args[0].startswith("-"):
+        return tui.render_plain_notice(
+            "usage: /delete <n|ses_…>  (n from /opencode; deletes the session "
+            "and its child sessions permanently)")
+    arg = args[0]
+    try:
+        rows = lister(LIST_LIMIT)
+    except Exception as exc:
+        return tui.render_plain_notice(f"could not list sessions: {exc}")
+    by_id = {r["id"]: r for r in rows}
+    if arg.startswith("ses_"):
+        target = by_id.get(arg)
+        if target is None:
+            return tui.render_plain_notice(
+                f"session {arg} not found in the last {LIST_LIMIT} — "
+                "run /opencode to browse")
+    else:
+        try:
+            n = int(arg)
+        except ValueError:
+            return tui.render_plain_notice(
+                f"unknown target {arg!r} — use a number from /opencode or a ses_… id")
+        # bind numbers to the listing the user last saw so a reorder between
+        # /opencode and /delete cannot delete the wrong session; the chosen
+        # id must still exist server-side
+        snap = _listing_cache.get(ctx.thread_id)
+        source = rows
+        if snap and time.time() - snap[1] <= LISTING_TTL and n <= len(snap[0]):
+            source = snap[0]
+        if n < 1 or n > len(source):
+            return tui.render_plain_notice(
+                f"no session #{n} (there are {len(source)}) — run /opencode")
+        target = source[n - 1]
+        if target["id"] not in by_id:
+            _listing_cache.pop(ctx.thread_id, None)
+            return tui.render_plain_notice(
+                "that session is no longer listed — run /opencode and retry")
+    try:
+        deleter(target["id"])
+    except Exception as exc:
+        return tui.render_plain_notice(
+            f"could not delete session {target['id']}: {exc}")
+    # forget any Gmail thread mappings that pointed at the deleted session:
+    # their next email starts a fresh session instead of resurrecting the id
+    affected = [tid for tid, value in ctx.thread_sessions.items()
+                if sessions.session_info(value)["session_id"] == target["id"]]
+    prev = {tid: ctx.thread_sessions.get(tid) for tid in affected}
+    for tid in affected:
+        ctx.thread_sessions.pop(tid, None)
+    try:
+        result = tui.render_delete(target, len(affected))
+        if affected:
+            sessions.save_sessions(ctx.thread_sessions)
+    except Exception:
+        for tid, value in prev.items():
+            if value is not None:
+                ctx.thread_sessions[tid] = value
+        log.exception("session mapping cleanup after delete failed; rolled back")
+        return tui.render_plain_notice(
+            f"session {target['id']} was deleted on the server, but updating "
+            "the local thread mapping failed — try /new on the affected thread")
+    log.info("deleted opencode session %s (%d thread mapping(s) detached)",
+             target["id"], len(affected))
+    return result
+
+
 def _new(ctx, args):
     """/new — detach this thread; the next email starts a fresh session."""
     entry = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
@@ -269,7 +343,7 @@ def _commit_attach(ctx, entry, render_fn, log_msg):
 _COMMANDS = {"status": _status, "sessions": _sessions, "open": _open,
              "tail": _tail, "stop": _stop, "help": _help,
              "opencode": _opencode, "oc": _opencode,
-             "resume": _resume, "new": _new}
+             "resume": _resume, "delete": _delete, "new": _new}
 
 
 def respond(cmd, args, ctx):
