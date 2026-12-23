@@ -1,4 +1,4 @@
-# Email Agent — Qwen Code or OpenCode over Gmail
+# Email Agent — You Autonomous AI Agents over Gmail
 
 Turn a Gmail mailbox into a remote control for a local coding agent —
 [Qwen Code](https://github.com/QwenLM/qwen-code) or [OpenCode](https://opencode.ai):
