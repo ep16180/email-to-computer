@@ -38,8 +38,10 @@ def new_session_id():
 
 
 def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
-              title=None):
-    # title: qwen has no session-naming flag; accepted for interface parity
+              title=None, stop_event=None):
+    # title: qwen has no session-naming flag; accepted for interface parity.
+    # stop_event: qwen runs are not interruptible mid-stream here — during an
+    # approval wait, /stop (or NO) blocks the tool call via the approval gate.
     return run_qwen(prompt, session_id, resume, attachments=attachments,
                     on_event=on_event)
 
@@ -111,6 +113,7 @@ def _consume_stream(proc, prompt, on_event=None):
         pass  # child died before reading stdin; handled via rc below
 
     result_text = None
+    tool_names = {}  # tool_use id -> name, for matching tool_result blocks
     try:
         for line in proc.stdout:
             line = line.strip()
@@ -132,12 +135,18 @@ def _consume_stream(proc, prompt, on_event=None):
                                  _tool_input_summary(block.get("input")))
                         _emit(on_event, "tool",
                               {"name": block.get("name"), "input": block.get("input")})
+                        if block.get("id"):
+                            tool_names[block["id"]] = block.get("name") or "tool"
             elif etype == "user":
                 for block in (ev.get("message") or {}).get("content", []):
                     if block.get("type") == "tool_result":
                         content = block.get("content")
                         text = content if isinstance(content, str) else json.dumps(content)
                         log.info("done< %s", str(text)[:200])
+                        _emit(on_event, "tool_result",
+                              {"name": tool_names.get(block.get("tool_use_id"), "tool"),
+                               "output": str(text), "exit": None,
+                               "status": "completed"})
             elif etype == "result":
                 result_text = ev.get("result") or ev.get("response")
     finally:

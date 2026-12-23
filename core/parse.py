@@ -74,3 +74,25 @@ def strip_quoted(text):
             break
         out.append(line)
     return "\n".join(out).strip()
+
+
+# ---------- reply commands (/status, /sessions, ...) ----------
+
+COMMAND_RE = re.compile(r"^/([A-Za-z]\w*)(?:[ \t]+(.*))?$")
+
+
+def extract_command(text):
+    """Return (name, args) if the first non-empty line is a /command.
+
+    Applied to quote-stripped bodies, so a reply above a quoted thread works.
+    Words starting with "/" are never decisions in the approval gate (see
+    agents/approvals.py), so commands and YES/NO cannot collide.
+    """
+    if not text:
+        return None, []
+    first = next((ln for ln in text.splitlines() if ln.strip()), "")
+    m = COMMAND_RE.match(first.strip())
+    if not m:
+        return None, []
+    args = (m.group(2) or "").strip()
+    return m.group(1).lower(), (args.split() if args else [])

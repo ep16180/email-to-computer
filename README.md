@@ -28,11 +28,24 @@ you@anywhere ◀──reply───────┘  in-thread, from the daemon 
 - **Live action logging** — both backends stream events (qwen `stream-json`, opencode
   `run --format json`); every tool call and text output is logged in real time.
 - **Live progress updates** — optionally email the action stream into the thread as it
-  happens (`progress_updates`: `off` | `tools` | `all`).
+  happens (`progress_updates`: `off` | `tools` | `all` | `live`). `tools`/`all` batch events
+  into TUI-style **digest emails** (a "redrawn screen" per flush); `live` sends one plain
+  email per event.
+- **TUI-style emails** — replies are `multipart/alternative`: a monospace, box-drawn HTML
+  layout (session header bar, tool-call panels, token/cost footer) with a plain-text
+  fallback, built to survive Gmail's sanitizer (inline styles, hard-wrapped art, dark-mode
+  opt-out). See [Gmail-native UI](#gmail-native-ui).
+- **Gmail-native UI** — the daemon maintains an `Agent` label hierarchy (`Agent/Active`,
+  `Agent/Waiting`, `Agent/Done`, `Agent/Error`) so the Gmail sidebar works as the agent's
+  session board, and every summary reply carries in-Gmail navigation buttons (label
+  searches + a prefilled "New task" compose link). No external links, nothing installed.
+- **Reply commands** — `/status`, `/sessions`, `/open <n>`, `/tail [n]`, `/stop`, `/help`
+  are answered locally by the daemon (no agent run, no quota).
 - **Email approval gates** (qwen backend) — with `approval_mode: "confirm"`, dangerous tools
   (Bash/Write/Edit by default) pause and email you an approval request; reply YES/NO in the
-  thread to allow or block. No reply before `approval_timeout` → the call is blocked
-  (fail-closed).
+  thread to allow or block (also `/yes`, `/no`, `/stop`). The triggering message is badged
+  `Agent/Waiting` while a gate is open. No reply before `approval_timeout` → the call is
+  blocked (fail-closed).
 - **Proper threading** — replies carry `In-Reply-To`/`References`/`threadId`, so chains stay
   coherent in any mail client.
 - **Retry-safe replies** — if sending a reply fails, the answer is cached and re-sent on later
@@ -109,7 +122,11 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `opencode_timeout` | `null` | Seconds before a stuck opencode run is killed. Defaults to `qwen_timeout`. |
 | `opencode_auto_approve` | `true` | Pass `--auto` to opencode: auto-approve permissions not explicitly denied. See [Security](#security). |
 | `log_file` | `null` | Optional additional log file (stderr is always logged). |
-| `progress_updates` | `"off"` | `"off"` \| `"tools"` \| `"all"` — email live run updates into the thread. |
+| `progress_updates` | `"off"` | `"off"` \| `"tools"` \| `"all"` \| `"live"` — `tools`/`all` email batched TUI-style digests during a run; `live` emails every event individually. |
+| `progress_batch_events` | `5` | Digest flush threshold: buffered events. |
+| `progress_flush_seconds` | `25` | Digest flush threshold: elapsed seconds since the last digest. |
+| `ui_labels` | `true` | Maintain the `Agent` label hierarchy + status badges in Gmail. |
+| `ui_daemon_address` | `null` | Address the "New task" button composes to; defaults to `from_address`. |
 | `approval_mode` | `"off"` | `"off"` \| `"confirm"` — gate `approval_tools` on an email reply (qwen backend only). |
 | `approval_tools` | `["Bash", "Write", "Edit"]` | Tool names gated when `approval_mode` is `"confirm"`. |
 | `approval_timeout` | `600` | Seconds a gated tool call waits for a YES/NO reply before being blocked. Must be lower than `qwen_timeout`. |
@@ -137,6 +154,57 @@ replies in a thread continue that session's conversation.
 
 The reply body is the agent's final answer text: text output produced *after* the last tool
 call (narration before a tool call is treated as process noise and dropped).
+
+## Gmail-native UI
+
+The whole UI lives inside Gmail — no external links, nothing installed on the client
+machine (a browser with webmail is the entire client). Three layers:
+
+**1. Label board.** With `ui_labels` enabled the daemon creates and maintains:
+
+| Label | Meaning |
+|---|---|
+| `Agent` | every agent conversation — click it in the sidebar = session list |
+| `Agent/Active` | a run is in progress right now |
+| `Agent/Waiting` | an approval gate is open — needs your input (unread count = badge) |
+| `Agent/Done` / `Agent/Error` | the last run finished / failed |
+
+One-time client-side setup (optional but recommended): create saved searches for
+`label:Agent`, `label:Agent/Waiting` and `is:unread label:Agent` — they become your
+navigation menu.
+
+**2. TUI-style emails.** Final replies and progress digests are `multipart/alternative`:
+the HTML part renders a monospace terminal-flavoured layout (session header bar, tool-call
+panels with output tails, token/cost footer); the plain part carries the same information
+in ASCII. Rendering follows Gmail's official CSS constraints: every critical style is
+inlined (the clipped-message view drops `<style>` blocks), box art is hard-wrapped at 72
+columns (`<pre>` becomes `pre-wrap`), and a `color-scheme: light only` meta tag keeps
+mobile dark-mode from inverting the colors.
+
+**3. In-Gmail buttons.** Every summary reply ends with navigation that stays inside Gmail:
+`#search/` fragment links open label views in the current tab, and "New task" opens Gmail's
+own composer prefilled for the daemon (`ui_daemon_address`). The raw URLs are also rendered
+as visible text, so navigation survives any Gmail URL-scheme change.
+
+### Reply commands
+
+| Command | Effect |
+|---|---|
+| `/status` | this thread's run state (session, tools, tokens, last events) |
+| `/sessions` | list agent sessions, most recent first |
+| `/open <n>` | details for session #n from `/sessions` |
+| `/tail [n]` | last n recorded events (default 10) |
+| `/stop` | request stop of the current run (opencode backend) |
+| `/help` | the command list |
+
+Commands are answered locally — no agent run, no quota. The daemon processes one message at
+a time, so a command sent during a run is answered after that run finishes; `/stop` during
+an approval wait is handled immediately by the approvals manager (it counts as `NO`). While
+a gate is open, `/yes`, `/no` and `/stop` count as decisions; other `/`-commands fall
+through to the main loop.
+
+Run state (`/status`, `/tail`, digests) is in-memory: rebuilt per run, lost on daemon
+restart — the mailbox stays the source of truth.
 
 ### 4. Authenticate
 
@@ -255,14 +323,19 @@ email-agent/
 ├── core/              # generic email machinery — no agent knowledge
 │   ├── config.py      #   config.json loading, runtime paths, constants
 │   ├── auth.py        #   one-time OAuth bootstrap → token.json
-│   ├── gmail.py       #   Gmail API: labels, fetch, in-thread send, marking
-│   ├── parse.py       #   MIME parsing: body, attachments, quote stripping
-│   ├── sessions.py    #   thread→session persistence (atomic writes)
+│   ├── gmail.py       #   Gmail API: labels, fetch, in-thread send (plain+HTML), marking
+│   ├── parse.py       #   MIME parsing: body, attachments, quote stripping, commands
+│   ├── runstate.py    #   in-memory per-thread run state (events, tools, tokens)
+│   ├── sessions.py    #   thread→session persistence (atomic writes, metadata)
 │   └── pending.py     #   generated-but-undelivered replies (retry store)
 ├── agents/            # agent-facing layer — one module per capability
 │   ├── dispatch.py    #   backend-agnostic message handling (allowlist, sessions, replies)
 │   ├── qwen.py        #   qwen backend: headless qwen runs
 │   ├── opencode.py    #   opencode backend: headless opencode run invocations
+│   ├── tui.py         #   TUI-style email renderers (plain + Gmail-safe HTML)
+│   ├── ui.py          #   Gmail-native UI: label board, in-Gmail navigation buttons
+│   ├── progress.py    #   batched progress digests during runs
+│   ├── commands.py    #   reply commands (/status /sessions /open /tail /stop /help)
 │   ├── approval_gate.py  # PreToolUse hook: writes a request, waits for a decision
 │   └── approvals.py   #   bridges approval requests/decisions to the email thread
 ├── tests/

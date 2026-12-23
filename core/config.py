@@ -17,6 +17,16 @@ ATTACHMENT_DIR = ROOT / "attachments"
 APPROVALS_DIR = ROOT / "approvals"
 PROCESSED_LABEL = "QwenProcessed"
 FAILED_LABEL = "QwenSendFailed"
+# Gmail-native UI: the daemon owns this label hierarchy so the Gmail sidebar
+# acts as the agent's "session list" / status board. Slash-named labels render
+# as a nested hierarchy in Gmail (both UI and API).
+SESSION_LABEL = "Agent"
+STATUS_LABELS = {"active": "Agent/Active", "waiting": "Agent/Waiting",
+                 "done": "Agent/Done", "error": "Agent/Error"}
+# Gmail API label colors (validated against the palette; ensure_labels falls
+# back to uncolored if the API rejects one)
+LABEL_COLORS = {"Agent": "#0b804b", "Agent/Active": "#eaa041",
+                "Agent/Waiting": "#cc3a21", "Agent/Error": "#cc3a21"}
 
 DEFAULTS = {
     "allowed_senders": [],       # required: addresses allowed to command the agent
@@ -37,7 +47,14 @@ DEFAULTS = {
     "model": None,               # optional qwen -m override
     "qwen_args": [],             # extra CLI args appended to every qwen call
     "log_file": None,            # optional additional log destination
-    "progress_updates": "off",   # off | tools | all — email live updates during a run
+    "progress_updates": "off",   # off | tools | all | live — tools/all batch events
+                                 # into TUI-style digest emails; live sends one
+                                 # plain email per event (legacy behavior)
+    "progress_batch_events": 5,  # digest flush threshold: buffered event count
+    "progress_flush_seconds": 25,  # digest flush threshold: elapsed seconds
+    "ui_labels": True,           # maintain the Agent label hierarchy in Gmail
+    "ui_daemon_address": None,   # address the "New task" button composes to;
+                                 # defaults to from_address
     "approval_mode": "off",      # off | confirm — gate approval_tools on an email reply
     "approval_tools": ["Bash", "Write", "Edit"],
     "approval_timeout": 600,     # seconds a tool call waits for an approval reply
@@ -92,3 +109,7 @@ APPROVAL_TOOLS = [str(t) for t in CFG["approval_tools"]]
 APPROVAL_TIMEOUT = int(CFG["approval_timeout"])
 OPENCODE_TIMEOUT = int(CFG["opencode_timeout"] or CFG["qwen_timeout"])
 OPENCODE_AUTO_APPROVE = _as_bool(CFG["opencode_auto_approve"])
+UI_LABELS = _as_bool(CFG["ui_labels"])
+UI_DAEMON_ADDRESS = CFG.get("ui_daemon_address") or FROM_ADDRESS
+PROGRESS_BATCH_EVENTS = int(CFG["progress_batch_events"])
+PROGRESS_FLUSH_SECONDS = int(CFG["progress_flush_seconds"])

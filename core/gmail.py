@@ -8,13 +8,30 @@ from googleapiclient.discovery import build
 
 from .auth import get_credentials
 from .config import (ALLOWED_SENDERS, FAILED_LABEL, FROM_ADDRESS,
-                     MAX_MESSAGES_PER_PASS, PROCESSED_LABEL)
+                     LABEL_COLORS, MAX_MESSAGES_PER_PASS, PROCESSED_LABEL,
+                     SESSION_LABEL, STATUS_LABELS, UI_LABELS)
 
 log = logging.getLogger("email-agent")
 
 
 def make_service():
     return build("gmail", "v1", credentials=get_credentials(), cache_discovery=False)
+
+
+def _create_label(svc, name):
+    body = {"name": name,
+            "labelListVisibility": "labelShow",
+            "messageListVisibility": "show"}
+    color = LABEL_COLORS.get(name)
+    if color:
+        # colors are cosmetic: retry uncolored if the API rejects the palette
+        try:
+            return svc.users().labels().create(
+                userId="me",
+                body={**body, "color": {"backgroundColor": color}}).execute()
+        except Exception:
+            log.info("label %s: color %s rejected; creating uncolored", name, color)
+    return svc.users().labels().create(userId="me", body=body).execute()
 
 
 def ensure_labels(svc):
@@ -25,18 +42,20 @@ def ensure_labels(svc):
         if lbl["name"] == "email-agent-processed":
             svc.users().labels().delete(userId="me", id=lbl["id"]).execute()
             log.info("removed obsolete hyphenated label")
+    names = [PROCESSED_LABEL, FAILED_LABEL]
+    if UI_LABELS:
+        # the Agent hierarchy is the Gmail-native "session board"; slash names
+        # render as a nested sidebar group
+        names += [SESSION_LABEL] + [STATUS_LABELS[s]
+                                    for s in ("active", "waiting", "done", "error")]
     out = {}
-    for name in (PROCESSED_LABEL, FAILED_LABEL):
+    for name in names:
         existing = svc.users().labels().list(userId="me").execute().get("labels", [])
         found = next((lbl["id"] for lbl in existing if lbl["name"] == name), None)
         if found:
             out[name] = found
         else:
-            created = svc.users().labels().create(userId="me", body={
-                "name": name,
-                "labelListVisibility": "labelShow",
-                "messageListVisibility": "show",
-            }).execute()
+            created = _create_label(svc, name)
             log.info("created label %s", name)
             out[name] = created["id"]
     return out
@@ -58,14 +77,18 @@ def fetch_unprocessed(svc):
     return res.get("messages", [])
 
 
-def mark_message(svc, msg_id, label_id):
+def mark_message(svc, msg_id, label_id, remove_labels=()):
     svc.users().messages().modify(
         userId="me", id=msg_id,
-        body={"addLabelIds": [label_id], "removeLabelIds": ["UNREAD", "SPAM"]},
+        body={"addLabelIds": [label_id],
+              "removeLabelIds": ["UNREAD", "SPAM", *remove_labels]},
     ).execute()
 
 
-def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references):
+def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references,
+               html=None, label_ids=None):
+    """Send an in-thread reply. With `html`, sends multipart/alternative
+    (plain first, HTML second) so TUI-styled mail degrades gracefully."""
     # folded headers from the original message may contain newlines, which
     # the email module rejects when re-setting them
     in_reply_to = " ".join((in_reply_to or "").split())
@@ -83,7 +106,12 @@ def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references):
     if refs:
         reply["References"] = refs
     reply.set_content(body)
+    if html:
+        reply.add_alternative(html, subtype="html")
     raw = base64.urlsafe_b64encode(reply.as_bytes()).decode()
-    svc.users().messages().send(
-        userId="me", body={"raw": raw, "threadId": thread_id}
+    send_body = {"raw": raw, "threadId": thread_id}
+    if label_ids:
+        send_body["labelIds"] = list(label_ids)
+    return svc.users().messages().send(
+        userId="me", body=send_body
     ).execute()

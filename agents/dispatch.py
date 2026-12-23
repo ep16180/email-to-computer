@@ -10,9 +10,17 @@ A backend module exposes:
     timeout            int            — agent-run watchdog budget (seconds)
     supports_approvals bool           — True if the email approval gate applies
     new_session_id()   str            — fresh session identifier for the backend
-    run_agent(prompt, session_id, resume, attachments=(), on_event=None, title=None) -> str
+    run_agent(prompt, session_id, resume, attachments=(), on_event=None, title=None,
+              stop_event=None) -> str
         title: suggested session title (the email subject), for backends whose
         CLI supports naming sessions; may be ignored
+        stop_event: threading.Event; when set the backend should wind the run
+        down and return "" (opencode terminates its child; qwen ignores it —
+        its approval gate turns /stop into a denial)
+
+Event kinds passed to on_event: "text" (str), "tool" ({name, input}),
+"tool_result" ({name, output, exit, status}), "step" ({tokens, cost, reason}),
+"error" (str).
 """
 import base64
 import logging
@@ -21,15 +29,35 @@ import subprocess
 from email import message_from_bytes
 from email.utils import parseaddr
 
+from agents import commands, progress, tui, ui
 from agents.approvals import ApprovalsManager
-from core import gmail, parse, pending, sessions
+from core import gmail, parse, pending, runstate, sessions
 from core.config import (ALLOWED_SENDERS, APPROVAL_MODE, APPROVAL_TIMEOUT,
                          APPROVALS_DIR, ATTACHMENT_DIR, FAILED_LABEL,
-                         MAX_SEND_ATTEMPTS, PROCESSED_LABEL, PROGRESS_UPDATES)
+                         MAX_SEND_ATTEMPTS, PROCESSED_LABEL, PROGRESS_UPDATES,
+                         PROGRESS_BATCH_EVENTS, PROGRESS_FLUSH_SECONDS,
+                         STATUS_LABELS)
 
 log = logging.getLogger("email-agent")
 
 _tool_input_summary = parse.summarize_tool_input
+
+
+def _format_live_event(kind, payload):
+    """Legacy one-email-per-event format (progress_updates: live)."""
+    if kind == "tool":
+        return f"[progress] {payload.get('name', 'tool')}: " \
+               f"{_tool_input_summary(payload.get('input'), 400)}"
+    if kind == "tool_result":
+        out = " ".join(str(payload.get("output") or "").split())[:300]
+        return f"[done] {payload.get('name', 'tool')}: {out}"
+    if kind == "error":
+        return f"[error] {str(payload)[:400]}"
+    if PROGRESS_UPDATES != "all":
+        return None
+    if kind == "text":
+        return "[update] " + " ".join(str(payload).split())[:500]
+    return None
 
 
 def build_prompt(sender_addr, subject, body, attachment_count):
@@ -48,7 +76,8 @@ def build_prompt(sender_addr, subject, body, attachment_count):
 def _send_cached_reply(svc, entry):
     try:
         gmail.send_reply(svc, entry["to"], entry["subject"], entry["reply"],
-                         entry["thread_id"], entry["in_reply_to"], entry["references"])
+                         entry["thread_id"], entry["in_reply_to"],
+                         entry["references"], html=entry.get("html"))
         return True
     except Exception:
         log.exception("failed to send reply for message %s", entry["msg_id"])
@@ -102,13 +131,25 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
     thread_id = full["threadId"]
     log.info("handling %r from %s (thread %s)", subject, sender_addr, thread_id)
 
+    # reply commands (/status, /sessions, ...) are answered locally: no agent
+    # run, no quota. They never create sessions.
+    cmd, cmd_args = parse.extract_command(body)
+    if cmd:
+        ctx = commands.CommandContext(svc, sender_addr, subject, thread_id,
+                                      msg_id, msg_id_header, references,
+                                      labels, thread_sessions)
+        commands.respond(cmd, cmd_args, ctx)
+        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
+        return
+
     if thread_id not in thread_sessions:
-        thread_sessions[thread_id] = backend.new_session_id()
+        thread_sessions[thread_id] = sessions.new_entry(backend.new_session_id(),
+                                                        subject)
         sessions.save_sessions(thread_sessions)
         resume = False
     else:
         resume = True
-    session_id = thread_sessions[thread_id]
+    session_id = sessions.session_info(thread_sessions[thread_id])["session_id"]
 
     att_paths = []
     try:
@@ -129,38 +170,67 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
 
     prompt = build_prompt(sender_addr, subject, body, len(att_paths))
 
-    on_event = None
+    # run state powers /status, /tail and the TUI digests; the Agent/Active
+    # label shows the thread as "running" on the Gmail label board
+    state = runstate.begin(thread_id, subject, session_id, backend.name)
+    ui.apply_status(svc, labels, msg_id, "active",
+                    remove=[STATUS_LABELS["done"], STATUS_LABELS["error"]])
+
+    reporter = None
     if PROGRESS_UPDATES in ("tools", "all"):
+        reporter = progress.ProgressDigest(
+            svc, sender_addr, subject, thread_id, msg_id_header, references,
+            state, mode=PROGRESS_UPDATES,
+            batch_events=PROGRESS_BATCH_EVENTS, flush_seconds=PROGRESS_FLUSH_SECONDS)
+        reporter.start()
+
+    on_event = None
+    if PROGRESS_UPDATES != "off":
         def on_event(kind, payload):
-            if kind == "tool":
-                text = (f"[progress] {payload['name']}: "
-                        f"{_tool_input_summary(payload['input'], 400)}")
-            else:
-                if PROGRESS_UPDATES != "all":
-                    return
-                text = "[update] " + str(payload)[:500]
-            gmail.send_reply(svc, sender_addr, subject, text, thread_id,
-                             msg_id_header, references)
+            runstate.record(state, kind, payload)
+            if reporter is not None:
+                reporter.on_event(kind, payload)
+            else:  # "live": legacy one-email-per-event
+                text = _format_live_event(kind, payload)
+                if text:
+                    gmail.send_reply(svc, sender_addr, subject, text, thread_id,
+                                     msg_id_header, references)
 
     manager = None
     if APPROVAL_MODE == "confirm" and backend.supports_approvals:
         manager = ApprovalsManager(
             svc, labels, sender_addr, subject, thread_id,
-            msg_id_header, references, APPROVALS_DIR, APPROVAL_TIMEOUT)
+            msg_id_header, references, APPROVALS_DIR, APPROVAL_TIMEOUT,
+            msg_id=msg_id)
         manager.start()
     try:
         summary = backend.run_agent(prompt, session_id, resume, attachments=att_paths,
                                     on_event=on_event,
-                                    title=f"email: {' '.join(subject.split())}")
+                                    title=f"email: {' '.join(subject.split())}",
+                                    stop_event=state.stop_requested)
+        status = "done"
     except subprocess.TimeoutExpired:
         summary = f"[agent error] {backend.name} timed out after {backend.timeout}s"
+        status = "timeout"
     except Exception as exc:
         log.exception("%s run failed", backend.name)
         summary = f"[agent error] {exc}"
+        status = "error"
     finally:
         if manager:
             manager.stop()
             manager.cleanup()
+        if reporter:
+            reporter.close()   # final digest flush before the summary reply
+            reporter.stop()
+
+    if state.stop_requested.is_set() and status == "done" and not summary:
+        summary = "[agent stopped by user request]"
+        status = "stopped"
+    runstate.finish(thread_id, status)
+    sessions.set_status(thread_sessions, thread_id, status)
+    ui.apply_status(svc, labels, msg_id, ui.end_status(status),
+                    remove=[STATUS_LABELS["active"]])
 
     if not summary:
         summary = "[agent returned an empty response]"
@@ -168,8 +238,14 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
     for p in att_paths:
         p.unlink(missing_ok=True)
 
+    # the final reply is the flagship TUI summary: answer panel + tool log +
+    # token footer + Gmail navigation buttons (plain part degrades gracefully)
+    plain, html_body = tui.render_summary(state, summary, status, subject=subject)
+    plain += ui.nav_footer_plain()
+    html_body += ui.nav_footer_html()
+
     entry = {"msg_id": msg_id, "to": sender_addr, "subject": subject,
-             "reply": summary, "thread_id": thread_id,
+             "reply": plain, "html": html_body, "thread_id": thread_id,
              "in_reply_to": msg_id_header, "references": references,
              "attempts": 1}
     pending_store[msg_id] = entry
@@ -178,7 +254,8 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
     if _send_cached_reply(svc, entry):
         log.info("replied to thread %s", thread_id)
         pending.delete_pending(msg_id)
-        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
+        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL],
+                           remove_labels=[STATUS_LABELS["active"]])
     else:
         log.warning("reply cached; will retry send (%d/%d attempts used)",
                     entry["attempts"], MAX_SEND_ATTEMPTS)

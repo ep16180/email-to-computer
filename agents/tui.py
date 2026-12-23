@@ -1,0 +1,422 @@
+"""TUI-style email renderers: every screen is a (plain, html) pair.
+
+Design constraints (Gmail's sanitizer, per the official Gmail CSS design doc):
+- <pre> is rewritten to pre-wrap, so every rendered line is hard-wrapped at
+  COLS by the sender — box art must never rely on nowrap.
+- <style> blocks can be dropped (clipped/"view as text" path, quoted replies),
+  so every critical style is inlined on the element AND mirrored in <head>.
+- No <details>, no flex/grid/positioning, no custom fonts (@font-face stripped).
+- Mobile dark theme inverts email colors unless the head carries
+  <meta name="color-scheme" content="light only">.
+- Everything is HTML-escaped; box-drawing characters are plain Unicode text.
+
+The plain part is what non-HTML clients (and Gmail's "view as text") show:
+ASCII-only, no box art, same information.
+"""
+import html as _html
+import textwrap
+from datetime import datetime
+
+from core import parse
+
+COLS = 72  # hard-wrap width: pre-wrap reflows anything wider
+
+MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace"
+
+# palette — light-safe panels with a dark header bar (OpenCode-TUI inspired).
+# Dark-on-light text survives mobile dark-mode inversion; the meta tag below
+# opts the body out of automatic recoloring where supported.
+PAGE_BG = "#f6f8fa"
+PANEL_BG = "#ffffff"
+HEAD_BG = "#1e1e2e"
+HEAD_FG = "#cdd6f4"
+BODY_FG = "#1f2328"
+MUTED = "#6c7086"
+GREEN = "#1a7f37"
+AMBER = "#9a6700"
+RED = "#cf222e"
+BLUE = "#0969da"
+BORDER = "#d0d7de"
+
+TOOL_COLORS = {"bash": AMBER, "shell": AMBER, "write": GREEN, "edit": GREEN,
+               "multiedit": GREEN, "read": BLUE, "webfetch": BLUE,
+               "websearch": BLUE, "grep": BLUE, "glob": BLUE, "task": BLUE}
+DEFAULT_TOOL_COLOR = BLUE
+
+
+def _e(text):
+    return _html.escape(str(text if text is not None else ""), quote=False)
+
+
+def _clock(ts=None):
+    return datetime.fromtimestamp(ts or datetime.now().timestamp()).strftime("%H:%M:%S")
+
+
+def _short_id(session_id):
+    sid = str(session_id or "")
+    if not sid:
+        return "?"
+    return f"{sid[:8]}…{sid[-4:]}" if len(sid) > 14 else sid
+
+
+def _trunc(text, width):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def hard_wrap(text, width=COLS, indent=""):
+    """Wrap every source line to <= width columns (box-art safe)."""
+    out = []
+    for line in str(text if text is not None else "").splitlines():
+        line = line.rstrip()
+        avail = max(8, width - len(indent))
+        if not line:
+            out.append(indent)
+            continue
+        wrapped = textwrap.wrap(line, width=avail, break_long_words=True,
+                                break_on_hyphens=False, placeholder="")
+        out.extend(indent + piece for piece in (wrapped or [indent.rstrip()]))
+    return out
+
+
+def _pre(text, color=BODY_FG, size=13, extra=""):
+    style = (f"font-family:{MONO};font-size:{size}px;line-height:1.5;margin:0;"
+             f"color:{color};white-space:pre-wrap;word-break:break-word;{extra}")
+    return f'<pre style="{style}">{_e(text)}</pre>'
+
+
+def _tool_color(name):
+    return TOOL_COLORS.get(str(name or "").lower(), DEFAULT_TOOL_COLOR)
+
+
+# ---------- page shell ----------
+
+def _page(header_text, panels, footer_text):
+    """panels: list of (body_html, border_color)."""
+    panel_html = "".join(
+        f'<tr><td style="background:{PANEL_BG};padding:10px 14px;'
+        f'border-left:3px solid {color};border-bottom:1px solid {BORDER};">'
+        f'{body}</td></tr>'
+        for body, color in panels)
+    return (
+        '<html><head>'
+        '<meta name="color-scheme" content="light only">'
+        '<meta name="viewport" content="width=device-width">'
+        '</head><body style="margin:0;padding:0;background:' + PAGE_BG + ';">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        'border="0" style="background:' + PAGE_BG + ';">'
+        '<tr><td align="center" style="padding:12px;">'
+        '<table role="presentation" width="640" cellpadding="0" cellspacing="0" '
+        'border="0" style="width:640px;max-width:100%;border:1px solid ' + BORDER +
+        ';border-radius:6px;overflow:hidden;background:' + PANEL_BG + ';">'
+        '<tr><td style="background:' + HEAD_BG + ';padding:10px 14px;">'
+        + _pre(header_text, HEAD_FG) + '</td></tr>'
+        + panel_html +
+        '<tr><td style="background:' + PAGE_BG + ';padding:8px 14px;'
+        'border-top:1px solid ' + BORDER + ';">'
+        + _pre(footer_text, MUTED, 12) + '</td></tr>'
+        '</table></td></tr></table></body></html>')
+
+
+# ---------- header / footer ----------
+
+def _header(state=None, status_word=None, subject=None):
+    backend = getattr(state, "backend", None) or "agent"
+    sid = _short_id(getattr(state, "session_id", None))
+    subj = _trunc(subject if subject is not None
+                  else getattr(state, "subject", "") or "(no subject)", COLS - 26)
+    line1 = f"┌─ {backend} · {sid} · {subj}"
+    if state is not None:
+        line2 = (f"│ {status_word or state.status} · {_clock(state.started)} · "
+                 f"{len(state.tools)} tools · in {state.tokens_in:,} / "
+                 f"out {state.tokens_out:,}")
+    else:
+        line2 = f"│ {status_word or ''} {_clock()}".rstrip()
+    line3 = "└" + "─" * max(0, COLS - 2 - len(_safe_prefix(line1)))
+    return "\n".join([_fit(line1), _fit(line2), line3])
+
+
+def _safe_prefix(line):
+    # width used by the ┌─ prefix so the closing rule lines up
+    return line.split(" ", 1)[0] if line.startswith("┌") else ""
+
+
+def _fit(line):
+    return line if len(line) <= COLS else line[:COLS - 1] + "…"
+
+
+def _footer(state=None, extra=""):
+    if state is not None:
+        base = (f"tokens {state.tokens_in:,} in / {state.tokens_out:,} out · "
+                f"steps {state.steps} · cost ${state.cost:.3f}")
+    else:
+        base = "email-agent"
+    hints = "/status /sessions /tail /stop /help"
+    return _fit(f"{base} · reply {hints}" + (f" · {extra}" if extra else ""))
+
+
+# ---------- event rendering ----------
+
+def _output_tail(output, head=3, tail=9, max_chars=1200):
+    """Head+tail excerpt of a tool output; returns (text, kept, total)."""
+    text = str(output or "").replace("\t", "    ")
+    lines = text.splitlines()
+    total = len(lines)
+    if total <= head + tail and len(text) <= max_chars:
+        return text, total, total
+    kept = lines[:head] + ["…"] + lines[-tail:]
+    out = "\n".join(kept)
+    if len(out) > max_chars:
+        out = out[:max_chars - 1] + "…"
+    return out, head + tail, total
+
+
+def render_event(kind, payload):
+    """(text_block, color) for one event, used by digests and /tail."""
+    payload = payload or {}
+    if kind == "tool":
+        name = payload.get("name", "tool")
+        summary = _one_line(parse_summary(payload.get("input")), 200)
+        return (f"● {name}  running…\n  {summary}", _tool_color(name))
+    if kind == "tool_result":
+        name = payload.get("name", "tool")
+        exit_code = payload.get("exit")
+        mark = "✔" if exit_code in (None, 0) else "✖"
+        color = _tool_color(name) if exit_code in (None, 0) else RED
+        head = f"{mark} {name}" + (f"  exit={exit_code}" if exit_code is not None else "")
+        out, kept, total = _output_tail(payload.get("output"))
+        if not out.strip():
+            return (head, color)
+        block = [head, "  output:"]
+        block += ["    " + line for line in out.splitlines()]
+        if kept < total:
+            block.append(f"  ({kept} of {total} lines)")
+        return ("\n".join(block), color)
+    if kind == "text":
+        return ("❝ " + _one_line(payload, 400), MUTED)
+    if kind == "error":
+        return ("✖ error: " + _one_line(payload, 300), RED)
+    if kind == "step":
+        return ("", MUTED)  # footers carry the token totals
+    return (f"{kind}: " + _one_line(payload, 160), MUTED)
+
+
+def _one_line(text, limit):
+    return _trunc(text, limit)
+
+
+def parse_summary(inp):
+    return parse.summarize_tool_input(inp, 200)
+
+
+# ---------- screens ----------
+
+def render_digest(state, batch, mode="tools"):
+    """Rolling 'redrawn screen' email: header + this batch's events + footer."""
+    panels = []
+    rendered = 0
+    for kind, payload in batch:
+        text, color = render_event(kind, payload)
+        if not text.strip():
+            continue
+        rendered += 1
+        if rendered > 5:
+            break
+        panels.append((_pre(text, color), color))
+    if rendered > 5:
+        panels.append((_pre(f"… +{rendered - 5} more events this flush", MUTED), MUTED))
+    if not panels:
+        panels = [(_pre("(no events)", MUTED), MUTED)]
+    status_word = f"{len(batch)} event{'s' if len(batch) != 1 else ''}"
+    plain_lines = [_plain_header(state, status_word), ""]
+    for kind, payload in batch:
+        text, _ = render_event(kind, payload)
+        for line in (text or "").splitlines():
+            plain_lines.append(_to_ascii(line))
+        plain_lines.append("")
+    plain_lines.append(_plain_footer(state))
+    return "\n".join(plain_lines), _page(_header(state, status_word), panels,
+                                         _footer(state))
+
+
+def render_summary(state, answer, status="done", subject=None):
+    """Flagship final email: answer + tool log + token footer."""
+    status = status or (state.status if state else "done")
+    answer = str(answer or "").strip() or "(empty response)"
+    answer_text = "\n".join(hard_wrap(answer))
+    panels = [(_pre(answer_text, BODY_FG), GREEN if status in ("done", "stopped")
+               else RED)]
+
+    tool_lines = []
+    if state is not None:
+        for entry in state.tools[-12:]:
+            summary = _one_line(parse_summary(entry.get("input")), 80)
+            mark = "✔" if entry.get("status") != "running" and entry.get("exit") in (None, 0) \
+                else ("✖" if entry.get("status") == "running" and entry.get("exit") not in (None, 0) else "●")
+            tool_lines.append(f"{mark} {entry['name']} · {summary}")
+        if len(state.tools) > 12:
+            tool_lines.append(f"… +{len(state.tools) - 12} earlier tool calls")
+    if tool_lines:
+        panels.append((_pre("tool calls\n" + "\n".join(tool_lines), MUTED), BORDER))
+
+    header = _header(state, status, subject=subject)
+    plain = [_plain_header(state, status), "", answer_text, ""]
+    if tool_lines:
+        plain += ["-- tool calls --"] + [_to_ascii(t) for t in tool_lines] + [""]
+    plain.append(_plain_footer(state))
+    return "\n".join(plain), _page(header, panels, _footer(state, status))
+
+
+def render_status(state, info=None):
+    info = info or {}
+    if state is None:
+        lines = [f"session: {info.get('session_id') or '(none recorded)'}",
+                 f"subject: {info.get('title') or '(unknown)'}",
+                 "no run recorded for this thread (state is per daemon uptime)"]
+        return _plain_block("status", lines), _page(
+            _header(None, "status", subject=info.get("title")),
+            [(_pre("\n".join(lines), BODY_FG), BORDER)], _footer())
+    lines = [
+        f"backend:   {state.backend}",
+        f"session:   {state.session_id}",
+        f"status:    {state.status}",
+        f"started:   {_clock(state.started)}  ({state.duration()}s ago)",
+        f"steps:     {state.steps}",
+        f"tools:     {len(state.tools)}",
+        f"tokens:    {state.tokens_in:,} in / {state.tokens_out:,} out",
+        f"cost:      ${state.cost:.3f}",
+    ]
+    if state.stop_requested.is_set():
+        lines.append("stop:      requested")
+    recent = list(state.events)[-5:]
+    if recent:
+        lines.append("last events:")
+        lines += ["  " + _to_ascii(runstate_line(ev)) for ev in recent]
+    return _plain_block("status", lines), _page(
+        _header(state, state.status), [(_pre("\n".join(lines), BODY_FG), BORDER)],
+        _footer(state))
+
+
+def render_sessions(rows):
+    """rows: [(n, title, status, updated_ts, short_id, thread_id)]."""
+    if not rows:
+        lines = ["(no sessions recorded yet)"]
+        return _plain_block("sessions", lines), _page(
+            _header(None, "sessions"), [(_pre("\n".join(lines), BODY_FG), BORDER)],
+            _footer())
+    lines = []
+    html_lines = []
+    for n, title, status, updated, sid, _tid in rows:
+        when = _clock(updated) if updated else "?"
+        title_text = _trunc(title, 40)
+        lines.append(f"{n:>2}. {sid}  [{status or '?'}]  {when}  {title_text}")
+        html_lines.append(f"{n:>2}. {sid}  [{_e(status or '?')}]  {when}  "
+                          f"{_e(title_text)}")
+    body = "\n".join(html_lines)
+    return _plain_block("sessions", lines), _page(
+        _header(None, f"{len(rows)} session(s)"), [(_pre(body, BODY_FG), BORDER)],
+        _footer())
+
+
+def render_open(row, events):
+    n, title, status, updated, sid, tid = row
+    lines = [f"session:  {sid}", f"subject:  {title or '(unknown)'}",
+             f"status:   {status or '?'}",
+             f"updated:  {_clock(updated) if updated else '?'}",
+             f"thread:   {tid}"]
+    if events:
+        lines.append("recent events:")
+        lines += ["  " + _to_ascii(runstate_line(ev)) for ev in events]
+    else:
+        lines.append("(no live events — run state is per daemon uptime)")
+    return _plain_block(f"session {n}", lines), _page(
+        _header(None, f"session {n}", subject=title),
+        [(_pre("\n".join(lines), BODY_FG), BORDER)], _footer())
+
+
+def render_tail(events, n):
+    if not events:
+        lines = ["(no events recorded — the daemon keeps state only while running)"]
+        return _plain_block("tail", lines), _page(
+            _header(None, "tail"), [(_pre("\n".join(lines), BODY_FG), BORDER)],
+            _footer())
+    lines = []
+    for ev in events[-n:]:
+        lines.append(f"{_clock(ev['t'])}  {_to_ascii(runstate_line(ev))}")
+    body = "\n".join(lines)
+    return _plain_block("tail", lines), _page(
+        _header(None, f"tail {len(events)}"), [(_pre(body, BODY_FG), BORDER)],
+        _footer())
+
+
+def render_stop(requested):
+    lines = ([f"stop requested for the current run ({_clock()})" if requested
+              else "no run in progress on this thread"]
+             + ["", "note: commands are handled between runs — while an agent",
+                "run is executing, a /stop reply lands when it finishes.",
+                "During an approval wait, /stop (or NO) blocks the tool call."])
+    return _plain_block("stop", lines), _page(
+        _header(None, "stop"), [(_pre("\n".join(lines), BODY_FG), AMBER)], _footer())
+
+
+def render_help(unknown=None):
+    lines = ([] if not unknown else [f"unknown command: /{unknown}", ""])
+    lines += [
+        "/status           this thread's run state (session, tools, tokens)",
+        "/sessions         list agent sessions, most recently active first",
+        "/open <n>         details for session #n from /sessions",
+        "/tail [n]         last n recorded events (default 10)",
+        "/stop             request stop of the current run",
+        "/help             this help",
+        "",
+        "Approvals: reply YES or NO to an approval email (also /yes, /no).",
+    ]
+    return _plain_block("help", lines), _page(
+        _header(None, "help"), [(_pre("\n".join(lines), BODY_FG), BORDER)], _footer())
+
+
+# ---------- plain-text helpers ----------
+
+def _plain_header(state, status_word):
+    backend = getattr(state, "backend", None) or "agent"
+    sid = _short_id(getattr(state, "session_id", None))
+    return f"== {backend} · {sid} · {status_word} · {_clock()} =="
+
+
+def _plain_footer(state):
+    if state is not None:
+        return (f"-- tokens {state.tokens_in:,} in / {state.tokens_out:,} out · "
+                f"steps {state.steps} · cost ${state.cost:.3f} · "
+                f"/status /sessions /tail /stop /help --")
+    return "-- email-agent · /status /sessions /tail /stop /help --"
+
+
+def _plain_block(title, lines):
+    return "\n".join([_plain_block_head(title)] + [_to_ascii(l) for l in lines]
+                     + [_plain_footer(None)])
+
+
+def _plain_block_head(title):
+    bar = "=" * COLS
+    return f"{bar}\n{title}\n{bar}"
+
+
+_ASCII_MAP = {
+    "┌": "+", "┐": "+", "└": "+", "┘": "+", "├": "+", "┤": "+",
+    "─": "-", "│": "|", "═": "=", "┃": "|",
+    "●": "*", "○": "-", "✔": "ok", "✖": "!!", "❝": ">", "…": "...",
+    "·": "-", "—": "-", "–": "-",
+}
+
+
+def _to_ascii(line):
+    # plain-text part must degrade gracefully in proportional-font clients:
+    # box/unicode art becomes ASCII, content is preserved
+    out = []
+    for ch in str(line):
+        out.append(_ASCII_MAP.get(ch, ch))
+    return "".join(out)
+
+
+def runstate_line(ev):
+    return ev.get("line") or f"{ev.get('kind')}: ?"

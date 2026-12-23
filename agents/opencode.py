@@ -35,9 +35,10 @@ def new_session_id():
     return "ses_" + secrets.token_hex(11)
 
 
-def run_agent(prompt, session_id, resume, attachments=(), on_event=None, title=None):
+def run_agent(prompt, session_id, resume, attachments=(), on_event=None, title=None,
+              stop_event=None):
     return _run_opencode(prompt, session_id, resume, attachments=attachments,
-                         on_event=on_event, title=title)
+                         on_event=on_event, title=title, stop_event=stop_event)
 
 
 # ---------- opencode subprocess ----------
@@ -75,12 +76,14 @@ def _drain_stderr(proc, chunks):
     return t
 
 
-def _consume_stream(proc, on_event=None):
+def _consume_stream(proc, on_event=None, stop_event=None):
     """Consume a running `opencode run --format json` process.
 
     Returns the final answer text (text parts after the last tool call),
     or None if the process failed before producing any answer text.
-    Raises subprocess.TimeoutExpired on watchdog kill.
+    Raises subprocess.TimeoutExpired on watchdog kill. When `stop_event`
+    is set, the process is terminated at the next event boundary and None
+    is returned (the caller renders a "stopped" summary).
     """
     timed_out = threading.Event()
     finished = threading.Event()
@@ -102,8 +105,14 @@ def _consume_stream(proc, on_event=None):
 
     answer_parts = []   # text of the current (post-tool) segment
     error_text = []
+    stopped = False
     try:
         for line in proc.stdout:
+            if stop_event is not None and stop_event.is_set():
+                log.info("stop requested; terminating opencode")
+                stopped = True
+                proc.terminate()
+                break
             line = line.strip()
             if not line:
                 continue
@@ -125,17 +134,35 @@ def _consume_stream(proc, on_event=None):
                 tool_input = state.get("input")
                 log.info("tool> %s %s", tool, _tool_input_summary(tool_input))
                 _emit(on_event, "tool", {"name": tool, "input": tool_input})
+                status = str(state.get("status") or "")
+                if status in ("completed", "error"):
+                    # v2 delivers the finished part in one event: surface the
+                    # output too (digests and the summary tool log use it)
+                    md = (state.get("metadata") or {}).get("metadata") or {}
+                    _emit(on_event, "tool_result",
+                          {"name": tool, "output": state.get("output") or "",
+                           "exit": md.get("exit"), "status": status})
                 # narration before a tool call is process noise, not the reply
                 answer_parts = []
+            elif etype == "step_finish":
+                tokens = part.get("tokens") or {}
+                _emit(on_event, "step", {"tokens": tokens,
+                                         "cost": part.get("cost") or 0,
+                                         "reason": part.get("reason")})
             elif etype == "error":
                 err = ev.get("error") or {}
                 error_text.append(str(err.get("message") or err))
                 log.error("opencode error event: %s", error_text[-1][:500])
+                _emit(on_event, "error", error_text[-1])
     finally:
         finished.set()
 
     rc = proc.wait()
     stderr_thread.join(timeout=5)
+    if stopped:
+        # user-requested stop: "" tells the caller to render a stopped summary
+        # (never retried as a failed session)
+        return ""
     # a watchdog kill (rc!=0) is a genuine timeout; a normal exit racing the
     # watchdog (rc==0) still returns whatever answer was produced
     if timed_out.is_set() and rc != 0:
@@ -162,18 +189,19 @@ def _emit(on_event, kind, payload):
 
 
 def _run_opencode(prompt, session_id, resume, attachments=(), on_event=None,
-                  title=None):
+                  title=None, stop_event=None):
     args = build_args(session_id, attachments, title=title) + [prompt]
     proc = subprocess.Popen(
         args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, cwd=AGENT_CWD)
-    text = _consume_stream(proc, on_event)
+    text = _consume_stream(proc, on_event, stop_event=stop_event)
     if text is not None:
+        # "" means the run was stopped by user request — not a failure to retry
         return text
-    if resume:
+    if resume and not (stop_event is not None and stop_event.is_set()):
         log.warning("opencode session %s failed; starting fresh session",
                     session_id)
         return _run_opencode(prompt, new_session_id(), resume=False,
                              attachments=attachments, on_event=on_event,
-                             title=title)
+                             title=title, stop_event=stop_event)
     raise RuntimeError("opencode produced no answer (see agent.log)")

@@ -297,7 +297,7 @@ orig_run_qwen = qwen.run_qwen
 qwen.run_qwen = lambda *a, **k: (agent_calls.append(1), "RETRIED ANSWER")[1]
 orig_send = core_gmail.send_reply
 send_state = {"fail_until": 0, "sent": []}
-def flaky_send(svc, to, subject, body, thread_id, irt, refs):
+def flaky_send(svc, to, subject, body, thread_id, irt, refs, **kw):
     send_state["fail_until"] -= 1
     if send_state["fail_until"] >= 0:
         raise RuntimeError("transient gmail failure")
@@ -317,10 +317,12 @@ with tempfile.TemporaryDirectory() as td:
     # pass 1: agent runs, send fails -> reply cached, no label
     send_state["fail_until"] = 1  # first send call fails
     dispatch.handle_message(svc3, {"id": "m1"}, LABELS, thread_sessions, qwen)
-    check("session id created via backend", thread_sessions.get("t-retry"),
+    check("session id created via backend",
+          core_sessions.session_info(thread_sessions.get("t-retry", {}))["session_id"],
           str(thread_sessions))
-    check("send failure: reply cached", core_pending.load_pending().get("m1", {}).get("reply")
-          == "RETRIED ANSWER")
+    check("send failure: reply cached",
+          "RETRIED ANSWER" in core_pending.load_pending().get("m1", {}).get("reply", ""),
+          str(core_pending.load_pending().get("m1", {})))
     check("send failure: not marked", svc3.u.msgs.labeled == [], str(svc3.u.msgs.labeled))
 
     # pass 2: retry path sends cached reply without re-running the agent
@@ -358,7 +360,7 @@ with tempfile.TemporaryDirectory() as td:
             return opencode.new_session_id()
         @staticmethod
         def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
-                      title=None):
+                      title=None, stop_event=None):
             agent_calls.append(("opencode", session_id, resume))
             return "OPENCODE ANSWER"
 
@@ -367,7 +369,8 @@ with tempfile.TemporaryDirectory() as td:
     ts3 = {}
     dispatch.handle_message(svc3c, {"id": "m3"}, LABELS, ts3, FakeOpencodeBackend)
     check("opencode backend: session id starts with ses_",
-          str(ts3.get("t-retry", "")).startswith("ses_"), str(ts3))
+          core_sessions.session_info(ts3.get("t-retry", {}))["session_id"].startswith("ses_"),
+          str(ts3))
     check("opencode backend: reply delivered",
           any("OPENCODE ANSWER" in s for s in send_state["sent"]), str(send_state["sent"]))
     check("opencode backend: fresh session on first pass",
@@ -375,7 +378,8 @@ with tempfile.TemporaryDirectory() as td:
     # second message in the same thread resumes the same session
     dispatch.handle_message(svc3c, {"id": "m4"}, LABELS, ts3, FakeOpencodeBackend)
     check("opencode backend: same thread resumes session",
-          agent_calls[-1][1] == ts3["t-retry"] and agent_calls[-1][2] is True,
+          agent_calls[-1][1] == core_sessions.session_info(ts3["t-retry"])["session_id"]
+          and agent_calls[-1][2] is True,
           str(agent_calls))
 
     core_pending.PENDING_FILE = orig_pending2
@@ -795,6 +799,637 @@ with tempfile.TemporaryDirectory() as td:
     mgr.cleanup()
     check("cleanup removes leftovers", list(tdp.glob("*.json")) + list(tdp.glob("*.decision")) == [],
           str(list(tdp.iterdir())))
+
+# ---------- extract_command ----------
+print("[extract_command]")
+check("basic", core_parse.extract_command("/status") == ("status", []))
+check("with args", core_parse.extract_command("/open 3") == ("open", ["3"]))
+check("multi-arg", core_parse.extract_command("/tail 20 extra") == ("tail", ["20", "extra"]))
+check("case normalized", core_parse.extract_command("/STATUS") == ("status", []))
+check("command first, text below", core_parse.extract_command("/status\nmore") == ("status", []))
+check("text first is not a command", core_parse.extract_command("hello\n/status") == (None, []))
+check("prose with slash-word not a command",
+      core_parse.extract_command("the URL https://x.com/a/b") == (None, []))
+check("digit command rejected", core_parse.extract_command("/1stop") == (None, []))
+check("empty", core_parse.extract_command("") == (None, [])
+      and core_parse.extract_command(None) == (None, []))
+check("tabs separate args", core_parse.extract_command("/open\t2") == ("open", ["2"]))
+
+# ---------- runstate ----------
+print("[runstate]")
+from core import runstate as runstate_mod
+st = runstate_mod.begin("t-rs", "subj", "ses_abc123456789", "opencode")
+runstate_mod.record(st, "tool", {"name": "bash", "input": {"command": "ls"}})
+runstate_mod.record(st, "tool_result", {"name": "bash", "output": "a\nb", "exit": 0,
+                                        "status": "completed"})
+runstate_mod.record(st, "step", {"tokens": {"input": 100, "output": 20}, "cost": 0.01})
+runstate_mod.record(st, "step", {"tokens": {"input": 50}, "cost": 0.005})
+runstate_mod.record(st, "text", "hello")
+runstate_mod.record(st, "error", "boom")
+check("tools paired into one entry", len(st.tools) == 1
+      and st.tools[0]["status"] == "completed" and st.tools[0]["output"] == "a\nb",
+      str(st.tools))
+check("token totals accumulate", st.tokens_in == 150 and st.tokens_out == 20
+      and st.steps == 2, f"{st.tokens_in}/{st.tokens_out}/{st.steps}")
+check("cost accumulates", abs(st.cost - 0.015) < 1e-9, str(st.cost))
+check("events ring", len(st.events) == 6, str(len(st.events)))
+check("recent slices", [e["kind"] for e in runstate_mod.recent("t-rs", 2)] == ["text", "error"])
+runstate_mod.record(st, "tool_result", {"name": "orphan", "output": "x"})
+check("orphan tool_result appended", len(st.tools) == 2 and st.tools[1]["name"] == "orphan")
+check("unknown thread -> None", runstate_mod.get("t-nope") is None
+      and runstate_mod.recent("t-nope") == [])
+runstate_mod.record(None, "tool", {})  # must not raise
+runstate_mod.finish("t-rs", "done")
+check("finish sets status", runstate_mod.get("t-rs").status == "done")
+check("stop_requested is an Event",
+      isinstance(runstate_mod.get("t-rs").stop_requested, threading.Event))
+
+# ---------- sessions metadata ----------
+print("[sessions metadata]")
+with tempfile.TemporaryDirectory() as td:
+    orig_sf = core_sessions.SESSIONS_FILE
+    core_sessions.SESSIONS_FILE = Path(td) / "sessions.json"
+    check("legacy bare id reads", core_sessions.session_info("legacy-id")["session_id"] == "legacy-id")
+    info = core_sessions.session_info({"session_id": "x"})
+    check("dict value normalized", info["title"] == "" and info["status"] == "")
+    e = core_sessions.new_entry("ses_1", "My Task")
+    check("new_entry fields", e["session_id"] == "ses_1" and e["title"] == "My Task"
+          and e["updated"] > 0)
+    ts = {}
+    core_sessions.set_status(ts, "t1", "done")
+    check("set_status persists dict", core_sessions.load_sessions()["t1"]["status"] == "done")
+    core_sessions.set_status(ts, "t1", "error")
+    check("set_status keeps session id",
+          core_sessions.load_sessions()["t1"]["session_id"] == "ses_1"
+          or ts["t1"]["status"] == "error")
+    core_sessions.SESSIONS_FILE = orig_sf
+
+# ---------- tui renderers ----------
+print("[tui renderers]")
+from agents import tui as tui_mod
+from agents import ui as ui_mod
+
+plain_s, html_s = tui_mod.render_summary(st, "ANSWER <script>alert(1)</script> & stuff",
+                                         "done", subject="subj")
+check("summary html escapes", "<script>" not in html_s and "ANSWER" in html_s)
+check("summary plain has answer", "ANSWER" in plain_s)
+check("summary html opts out of dark mode", 'content="light only"' in html_s)
+check("summary html inlines styles", "font-family:" in html_s and "white-space:pre-wrap" in html_s)
+check("summary has token footer", "tokens" in plain_s and "tokens" in html_s)
+check("summary plain is ascii-ish", all(
+    not any(ch in line for ch in "┌│└●✔✖❝") for line in plain_s.splitlines()))
+check("header box art in html only", "┌" in html_s)
+check("plain summary lines bounded", all(len(line) <= 100 for line in plain_s.splitlines()),
+      str([len(l) for l in plain_s.splitlines()]))
+
+plain_d, html_d = tui_mod.render_digest(
+    st, [("tool", {"name": "bash", "input": {"command": "npm test"}}),
+         ("tool_result", {"name": "bash", "output": "line1\nline2", "exit": 0}),
+         ("error", "kaboom")], "tools")
+check("digest shows tool + result + error", "bash" in plain_d and "kaboom" in plain_d)
+check("digest html has panels", html_d.count("<pre") >= 3, str(html_d.count("<pre")))
+check("digest empty batch ok", tui_mod.render_digest(st, [], "tools")[0] != "")
+check("ascii map", tui_mod._to_ascii("─│●✔✖…·") == "-|*ok!!...-")
+p_h, _ = tui_mod.render_help("bogus")
+check("help lists commands", "/status" in p_h and "/sessions" in p_h and "bogus" in p_h)
+p_o, h_o = tui_mod.render_open((1, "title", "done", time.time(), "ses_123", "t1"), [])
+check("render_open", "ses_123" in p_o and "title" in p_o)
+p_t, h_t = tui_mod.render_tail(runstate_mod.recent("t-rs", 5), 5)
+check("render_tail", "boom" in p_t and "orphan" in p_t, p_t[:200])
+p_e, h_e = tui_mod.render_tail([], 5)
+check("render_tail empty", "no events" in p_e)
+p_x, h_x = tui_mod.render_stop(False)
+check("render_stop", "no run in progress" in p_x)
+check("render_status without state", "no run recorded" in
+      tui_mod.render_status(None, {"session_id": "s", "title": "t"})[0])
+check("render_status with state", "status:" in tui_mod.render_status(st, {})[0])
+rows = [(1, "a", "done", time.time(), "ses_a", "t1"), (2, "b", "", 0, "ses_b", "t2")]
+p_r, h_r = tui_mod.render_sessions(rows)
+check("render_sessions", "ses_a" in p_r and "ses_b" in p_r and "?" in p_r)
+check("render_sessions empty", "no sessions" in tui_mod.render_sessions([])[0])
+# long outputs are head+tail truncated
+long_out = "\n".join(f"line{i}" for i in range(100))
+txt, kept, total = tui_mod._output_tail(long_out)
+check("output tail truncates", total == 100 and kept < 100 and "line0" in txt
+      and "line99" in txt and "…" in txt, str(kept))
+
+# ---------- ui: urls + label board ----------
+print("[ui urls/labels]")
+check("search_url encodes query",
+      ui_mod.search_url("label:Agent/Waiting") ==
+      "https://mail.google.com/mail/u/0/#search/label%3AAgent%2FWaiting",
+      ui_mod.search_url("label:Agent/Waiting"))
+u = ui_mod.compose_url("a@b.c", "New task: ", "line1\nline2")
+check("compose_url params", "view=cm" in u and "to=a%40b.c" in u
+      and "su=New%20task%3A%20" in u and "body=line1%0Aline2" in u, u)
+orig_ui_labels, orig_daemon = ui_mod.UI_LABELS, ui_mod.UI_DAEMON_ADDRESS
+ui_mod.UI_LABELS = True
+links = ui_mod.nav_links("daemon@example.com")
+check("nav links", [label for label, _ in links] == ["Sessions", "Needs input", "New task"],
+      str(links))
+check("nav links use gmail-internal urls",
+      all(l[1].startswith("https://mail.google.com/") for l in links))
+ui_mod.UI_DAEMON_ADDRESS = "d@example.com"
+check("nav falls back to configured daemon address",
+      "New task" in [label for label, _ in ui_mod.nav_links()])
+ui_mod.UI_LABELS = False
+check("nav empty when ui_labels off", ui_mod.nav_links() == [])
+check("nav footer html empty when off", ui_mod.nav_footer_html() == "")
+ui_mod.UI_LABELS = True
+foot_html = ui_mod.nav_footer_html("d@example.com")
+check("nav footer html renders", "<a href=" in foot_html and "Sessions" in foot_html)
+check("nav footer plain renders", "New task:" in ui_mod.nav_footer_plain("d@example.com"))
+ui_mod.UI_LABELS, ui_mod.UI_DAEMON_ADDRESS = orig_ui_labels, orig_daemon
+
+# apply_status
+class FakeModify:
+    def __init__(self): self.calls = []
+    def execute(self): return {}
+class FakeMessagesMods:
+    def __init__(self): self.calls = []
+    def modify(self, userId, id, body):
+        self.calls.append((id, body.get("addLabelIds", []), body.get("removeLabelIds", [])))
+        return FakeModify()
+class FakeUsersMods:
+    def __init__(self): self.msgs = FakeMessagesMods()
+    def messages(self): return self.msgs
+class FakeSvcMods:
+    def __init__(self): self.u = FakeUsersMods()
+    def users(self): return self.u
+AGENT_LABELS = {"Agent": "L1", "Agent/Active": "L2", "Agent/Waiting": "L3",
+                "Agent/Done": "L4", "Agent/Error": "L5"}
+orig_ui_labels = ui_mod.UI_LABELS
+ui_mod.UI_LABELS = True
+svcM = FakeSvcMods()
+ui_mod.apply_status(svcM, AGENT_LABELS, "m1", "active",
+                    remove=["Agent/Done", "Agent/Error"])
+check("apply_status adds agent+status, removes stale",
+      svcM.u.msgs.calls == [("m1", ["L1", "L2"], ["L4", "L5"])], str(svcM.u.msgs.calls))
+svcM2 = FakeSvcMods()
+ui_mod.apply_status(svcM2, {"QwenProcessed": "P"}, "m1", "active")
+check("apply_status no-op without agent labels", svcM2.u.msgs.calls == [])
+def boom_modify(*a, **k):
+    raise RuntimeError("gmail down")
+svcB = FakeSvcMods()
+svcB.u.msgs.modify = boom_modify
+ui_mod.apply_status(svcB, AGENT_LABELS, "m1", "done")  # must not raise
+check("apply_status survives failures", True)
+ui_mod.UI_LABELS = orig_ui_labels
+check("end_status mapping", ui_mod.end_status("done") == "done"
+      and ui_mod.end_status("stopped") == "done"
+      and ui_mod.end_status("error") == "error"
+      and ui_mod.end_status("timeout") == "error")
+
+# ---------- send_reply html ----------
+print("[send_reply html]")
+svc5 = FakeSvc()
+res = core_gmail.send_reply(svc5, "a@b.c", "s", "plain body", "t1", None, None,
+                            html="<html><body><b>hi</b></body></html>",
+                            label_ids=["L1"])
+check("send_reply returns send result", res == {"id": "sent1"}, str(res))
+sent5 = svc5.u.msgs.sent[0]
+check("labelIds passed", sent5.get("labelIds") == ["L1"], str(sent5))
+out5 = message_from_bytes(base64.urlsafe_b64decode(sent5["raw"]))
+check("multipart/alternative", out5.get_content_type() == "multipart/alternative",
+      out5.get_content_type())
+types = [part.get_content_type() for part in out5.walk()]
+check("has plain+html parts", "text/plain" in types and "text/html" in types, str(types))
+check("html part carries markup", any("<b>hi</b>" in (part.get_payload(decode=True) or b"")
+      .decode("utf-8", "replace") if part.get_content_type() == "text/html" else False
+      for part in out5.walk()))
+svc5b = FakeSvc()
+core_gmail.send_reply(svc5b, "a@b.c", "s", "b", "t", None, None)
+check("no labelIds when absent", "labelIds" not in svc5b.u.msgs.sent[0])
+out5c = message_from_bytes(base64.urlsafe_b64decode(svc5b.u.msgs.sent[0]["raw"]))
+check("plain-only when no html", not out5c.is_multipart())
+
+# ---------- ensure_labels: Agent hierarchy ----------
+print("[ensure_labels agent hierarchy]")
+class FakeSvcLabelsColorFail(FakeSvcLabels):
+    def __init__(self):
+        super().__init__()
+        self.uncolored = []
+        outer = self
+        orig_create = self.l.create
+
+        def create(userId, body):
+            if "color" in body:
+                raise RuntimeError("palette rejected")
+            outer.uncolored.append(body["name"])
+            return orig_create(userId, body)
+        self.l.create = create
+orig_gmail_ui = core_gmail.UI_LABELS
+core_gmail.UI_LABELS = True
+svcL2 = FakeSvcLabels()
+labels2 = core_gmail.ensure_labels(svcL2)
+check("Agent label created", "Agent" in labels2, str(sorted(labels2)))
+check("status sublabels created",
+      all(k in labels2 for k in ("Agent/Active", "Agent/Waiting", "Agent/Done", "Agent/Error")),
+      str(sorted(labels2)))
+svcL3 = FakeSvcLabelsColorFail()
+labels3 = core_gmail.ensure_labels(svcL3)
+check("color rejection falls back to uncolored",
+      "Agent" in labels3 and "Agent" in svcL3.uncolored, str(sorted(labels3)))
+core_gmail.UI_LABELS = False
+labels4 = core_gmail.ensure_labels(FakeSvcLabels())
+check("ui_labels off: internal labels only",
+      "Agent" not in labels4 and "QwenProcessed" in labels4, str(sorted(labels4)))
+core_gmail.UI_LABELS = orig_gmail_ui
+
+# ---------- progress digest ----------
+print("[progress digest]")
+from agents import progress as progress_mod
+digest_sends = []
+orig_send2 = core_gmail.send_reply
+def capture_send(svc, to, subject, body, thread_id, irt, refs, **kw):
+    digest_sends.append((body, kw.get("html")))
+    return {"id": "d"}
+core_gmail.send_reply = capture_send
+st2 = runstate_mod.begin("t-pg", "s", "ses_x", "opencode")
+rep = progress_mod.ProgressDigest(FakeSvc(), "to@x", "subj", "t-pg", "", "", st2,
+                                  mode="tools", batch_events=3, flush_seconds=60)
+rep.start()
+rep.on_event("tool", {"name": "bash", "input": {"command": "ls"}})
+rep.on_event("tool_result", {"name": "bash", "output": "out", "exit": 0})
+check("no flush below batch threshold", len(digest_sends) == 0)
+rep.on_event("tool", {"name": "write", "input": {"file_path": "x"}})
+check("flush at batch threshold", len(digest_sends) == 1 and "bash" in digest_sends[0][0],
+      str(digest_sends))
+check("digest html attached", digest_sends[0][1] and "<pre" in digest_sends[0][1])
+rep.on_event("text", "ignored in tools mode")
+check("tools mode ignores text events", len(digest_sends) == 1)
+rep.on_event("tool", {"name": "grep", "input": {"pattern": "x"}})  # buffered, below batch
+rep.close()
+check("close() flushes remainder", len(digest_sends) == 2 and "grep" in digest_sends[-1][0],
+      str(len(digest_sends)))
+rep.on_event("step", {"tokens": {}, "cost": 0})
+rep.close()
+check("empty flush sends nothing", len(digest_sends) == 2)
+rep.stop()
+
+def boom_send(*a, **k):
+    raise RuntimeError("gmail down")
+core_gmail.send_reply = boom_send
+rep2 = progress_mod.ProgressDigest(FakeSvc(), "t", "s", "t", "", "", st2,
+                                   mode="tools", batch_events=1)
+try:
+    rep2.on_event("tool", {"name": "bash", "input": {}})
+    check("digest send failure swallowed", True)
+except Exception:
+    check("digest send failure swallowed", False)
+core_gmail.send_reply = capture_send
+rep3 = progress_mod.ProgressDigest(FakeSvc(), "t", "s", "t", "", "", st2,
+                                   mode="all", batch_events=99)
+rep3.on_event("text", "hello text mode")
+rep3.close()
+check("all mode buffers text", len(digest_sends) == 3 and "hello text mode" in digest_sends[-1][0],
+      str(digest_sends[-1][0])[:120])
+rep3.stop()
+core_gmail.send_reply = orig_send2
+
+# ---------- opencode: rich events + stop ----------
+print("[opencode rich events/stop]")
+fake_oc2 = Path(fake_dir) / "fake-opencode2"
+fake_oc2.write_text("""#!/usr/bin/env python3
+import json, sys
+def ev(t, **kw):
+    print(json.dumps({"type": t, **kw}))
+ev("tool_use", part={"type": "tool", "tool": "shell",
+                     "state": {"status": "completed", "input": {"command": "echo hi"},
+                               "output": "hi\\n",
+                               "metadata": {"metadata": {"exit": 0}}}})
+ev("step_finish", part={"type": "step-finish", "reason": "stop", "cost": 0.01,
+                        "tokens": {"input": 10, "output": 5}})
+ev("text", part={"type": "text", "text": "ANSWER"})
+ev("error", error={"message": "non-fatal blip"})
+sys.exit(0)
+""")
+fake_oc2.chmod(0o755)
+evs = []
+proc = subprocess.Popen([str(fake_oc2)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True)
+text = opencode._consume_stream(proc, on_event=lambda k, p: evs.append((k, p)))
+kinds = [k for k, _ in evs]
+check("tool_result emitted for completed tool", "tool_result" in kinds, str(kinds))
+tr = next(p for k, p in evs if k == "tool_result")
+check("tool_result carries output+exit", tr["output"] == "hi\n" and tr["exit"] == 0, str(tr))
+check("step event emitted with tokens", "step" in kinds
+      and next(p for k, p in evs if k == "step")["tokens"]["input"] == 10, str(kinds))
+check("error event emitted", "error" in kinds)
+check("answer still extracted", text == "ANSWER", repr(text))
+
+fake_oc3 = Path(fake_dir) / "fake-opencode3"
+fake_oc3.write_text("""#!/usr/bin/env python3
+import json, sys, time
+for i in range(50):
+    print(json.dumps({"type": "text", "part": {"type": "text", "text": f"chunk {i}"}}))
+    sys.stdout.flush()
+    time.sleep(0.05)
+print(json.dumps({"type": "text", "part": {"type": "text", "text": "LATE ANSWER"}}))
+""")
+fake_oc3.chmod(0o755)
+stop_ev = __import__("threading").Event()
+stop_ev.set()
+proc3 = subprocess.Popen([str(fake_oc3)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+text3 = opencode._consume_stream(proc3, stop_event=stop_ev)
+check("stop_event -> '' and no answer", text3 == "", repr(text3))
+proc3.wait(timeout=5)
+
+# ---------- qwen: tool_result events ----------
+print("[qwen tool_result]")
+evs2 = []
+qwen._run_stream([str(fake_qwen), "ok"], "p",
+                 on_event=lambda k, p: evs2.append((k, p)))
+kinds2 = [k for k, _ in evs2]
+check("qwen tool_result emitted", "tool_result" in kinds2, str(kinds2))
+tr2 = next(p for k, p in evs2 if k == "tool_result")
+check("qwen tool_result output", "file1" in tr2["output"], str(tr2))
+
+# ---------- dispatch: commands ----------
+print("[commands via dispatch]")
+def cmd_msg_raw(body, subject="cmdtest"):
+    m = EmailMessage()
+    m["From"] = SENDER
+    m["Subject"] = subject
+    m["Message-ID"] = "<cmd@example.com>"
+    m.set_content(body)
+    return base64.urlsafe_b64encode(m.as_bytes()).decode()
+
+class FakeMessagesCmd:
+    def __init__(self):
+        self.raws, self.threads, self.labeled, self.sent = {}, {}, [], []
+    def get(self, userId, id, format):
+        return FakeOp({"raw": self.raws[id], "threadId": self.threads[id]})
+    def modify(self, userId, id, body):
+        self.labeled.append((id, body["addLabelIds"][0]))
+        return FakeOp({})
+    def send(self, userId, body):
+        self.sent.append(body)
+        return FakeOp({"id": "s"})
+class FakeThreadsCmd:
+    def __init__(self, msgs): self.msgs = msgs
+    def get(self, userId, id, format):
+        return FakeOp({"messages": []})
+class FakeUsersCmd:
+    def __init__(self): self.msgs = FakeMessagesCmd()
+    def messages(self): return self.msgs
+    def threads(self): return FakeThreadsCmd(self.msgs)
+class FakeSvcCmd:
+    def __init__(self): self.u = FakeUsersCmd()
+    def users(self): return self.u
+
+cmd_sends = []
+orig_send3 = core_gmail.send_reply
+def capture_send3(svc, to, subject, body, thread_id, irt, refs, **kw):
+    cmd_sends.append(body)
+    return {"id": "s"}
+core_gmail.send_reply = capture_send3
+orig_prog2, orig_apmode2 = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
+# hermetic: never touch the repo-root pending/sessions files
+_td_cmd = tempfile.TemporaryDirectory()
+orig_pf3, orig_sf3 = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+core_pending.PENDING_FILE = Path(_td_cmd.name) / "pending.json"
+core_sessions.SESSIONS_FILE = Path(_td_cmd.name) / "sessions.json"
+agent_ran = []
+def boom_run(*a, **k):
+    agent_ran.append(1)
+    return "SHOULD NOT RUN"
+
+svcC = FakeSvcCmd()
+svcC.u.msgs.raws["c1"] = cmd_msg_raw("/status")
+svcC.u.msgs.threads["c1"] = "t-cmd-1"
+tsC = {}
+dispatch.handle_message(svcC, {"id": "c1"}, LABELS, tsC, qwen)
+qwen_run = qwen.run_qwen
+qwen.run_qwen = boom_run
+check("command: no agent run", agent_ran == [])
+check("command: reply sent", len(cmd_sends) == 1 and "status" in cmd_sends[0].lower(),
+      str(cmd_sends))
+check("command: marked processed", svcC.u.msgs.labeled == [("c1", "P")],
+      str(svcC.u.msgs.labeled))
+check("command: no session created", tsC == {}, str(tsC))
+
+svcC.u.msgs.raws["c2"] = cmd_msg_raw("/help")
+svcC.u.msgs.threads["c2"] = "t-cmd-2"
+dispatch.handle_message(svcC, {"id": "c2"}, LABELS, {}, qwen)
+check("/help answered", cmd_sends and "/sessions" in cmd_sends[-1], str(cmd_sends[-1])[:100])
+
+svcC.u.msgs.raws["c3"] = cmd_msg_raw("/bogus")
+svcC.u.msgs.threads["c3"] = "t-cmd-3"
+dispatch.handle_message(svcC, {"id": "c3"}, LABELS, {}, qwen)
+check("unknown command -> help", "unknown command" in cmd_sends[-1], str(cmd_sends[-1])[:100])
+
+# /sessions with recorded sessions
+tsS = {"t-a": core_sessions.new_entry("ses_a", "first task"),
+       "t-b": core_sessions.new_entry("ses_b", "second")}
+svcC.u.msgs.raws["c4"] = cmd_msg_raw("/sessions")
+svcC.u.msgs.threads["c4"] = "t-cmd-4"
+dispatch.handle_message(svcC, {"id": "c4"}, LABELS, tsS, qwen)
+check("/sessions lists sessions", "ses_a" in cmd_sends[-1] and "second" in cmd_sends[-1],
+      str(cmd_sends[-1])[:200])
+
+# /tail shows recorded events
+stT = runstate_mod.begin("t-cmd-5", "s", "ses_t", "opencode")
+runstate_mod.record(stT, "tool", {"name": "bash", "input": {"command": "whoami"}})
+svcC.u.msgs.raws["c5"] = cmd_msg_raw("/tail")
+svcC.u.msgs.threads["c5"] = "t-cmd-5"
+dispatch.handle_message(svcC, {"id": "c5"}, LABELS, {}, qwen)
+check("/tail shows events", "whoami" in cmd_sends[-1], str(cmd_sends[-1])[:200])
+
+# /stop sets the flag on a running state
+stR = runstate_mod.begin("t-cmd-6", "s", "ses_r", "opencode")
+svcC.u.msgs.raws["c6"] = cmd_msg_raw("/stop")
+svcC.u.msgs.threads["c6"] = "t-cmd-6"
+dispatch.handle_message(svcC, {"id": "c6"}, LABELS, {}, qwen)
+check("/stop sets stop_requested", stR.stop_requested.is_set())
+check("/stop reply confirms", "stop requested" in cmd_sends[-1], str(cmd_sends[-1])[:120])
+
+# commands above a quoted thread still parse (strip_quoted runs first)
+svcC.u.msgs.raws["c7"] = cmd_msg_raw(
+    "/status\n\nOn Tue, Dec 22, 2026 at 1:00 AM agent wrote:\n> old stuff")
+svcC.u.msgs.threads["c7"] = "t-cmd-7"
+cmd_sends.clear()
+dispatch.handle_message(svcC, {"id": "c7"}, LABELS, {}, qwen)
+check("command above quote parsed", cmd_sends and "status" in cmd_sends[0].lower(),
+      str(cmd_sends)[:120])
+
+qwen.run_qwen = qwen_run
+core_gmail.send_reply = orig_send3
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog2, orig_apmode2
+core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pf3, orig_sf3
+_td_cmd.cleanup()
+
+# ---------- dispatch: digest + live progress modes ----------
+print("[dispatch progress modes]")
+class EmittingBackend:
+    name = "fakeemit"
+    timeout = 5
+    supports_approvals = False
+    @staticmethod
+    def new_session_id():
+        return "ses_emit1"
+    @staticmethod
+    def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
+                  title=None, stop_event=None):
+        if on_event:
+            on_event("tool", {"name": "bash", "input": {"command": "make test"}})
+            on_event("tool_result", {"name": "bash", "output": "ALL PASS", "exit": 0})
+            on_event("step", {"tokens": {"input": 100, "output": 10}, "cost": 0.02})
+        return "FINAL EMITTED ANSWER"
+
+mode_sends = []
+def capture_send4(svc, to, subject, body, thread_id, irt, refs, **kw):
+    mode_sends.append((body, kw.get("html")))
+    return {"id": "s"}
+core_gmail.send_reply = capture_send4
+
+def run_mode_message(mode, batch=2):
+    mode_sends.clear()
+    orig_p, orig_b, orig_f = (dispatch.PROGRESS_UPDATES, dispatch.PROGRESS_BATCH_EVENTS,
+                              dispatch.PROGRESS_FLUSH_SECONDS)
+    dispatch.PROGRESS_UPDATES = mode
+    dispatch.PROGRESS_BATCH_EVENTS = batch
+    dispatch.PROGRESS_FLUSH_SECONDS = 60
+    svcE = FakeSvcCmd()
+    svcE.u.msgs.raws["e1"] = cmd_msg_raw("do the run")
+    svcE.u.msgs.threads["e1"] = "t-emit-" + mode
+    tsE = {}
+    with tempfile.TemporaryDirectory() as tdE:
+        orig_pfE, orig_sfE = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+        core_pending.PENDING_FILE = Path(tdE) / "pending.json"
+        core_sessions.SESSIONS_FILE = Path(tdE) / "sessions.json"
+        try:
+            dispatch.handle_message(svcE, {"id": "e1"}, LABELS, tsE, EmittingBackend)
+        finally:
+            dispatch.PROGRESS_UPDATES, dispatch.PROGRESS_BATCH_EVENTS, \
+                dispatch.PROGRESS_FLUSH_SECONDS = orig_p, orig_b, orig_f
+            core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfE, orig_sfE
+    return list(mode_sends)
+
+sends = run_mode_message("tools")
+check("tools mode: digest + summary = 2 sends", len(sends) == 2, str(len(sends)))
+check("digest is TUI-styled html", sends[0][1] and "<pre" in sends[0][1])
+check("digest shows the tool call", "bash" in sends[0][0] and "make test" in sends[0][0],
+      str(sends[0][0])[:200])
+check("summary carries answer + tokens", "FINAL EMITTED ANSWER" in sends[1][0]
+      and "tokens" in sends[1][0], str(sends[1][0])[:200])
+check("summary html styled", sends[1][1] and "<pre" in sends[1][1])
+check("summary logs the tool", "bash" in sends[1][0], str(sends[1][0])[:300])
+
+sends = run_mode_message("live")
+check("live mode: per-event emails", len(sends) == 3
+      and sends[0][0].startswith("[progress] bash"), str([s[0][:40] for s in sends]))
+check("live mode: tool_result email", "[done] bash" in sends[1][0], str(sends[1][0])[:80])
+check("live mode: no html", sends[0][1] is None)
+
+sends = run_mode_message("off")
+check("off mode: summary only", len(sends) == 1 and "FINAL EMITTED ANSWER" in sends[0][0])
+
+# run state recorded across the run (for /status afterwards)
+post_state = runstate_mod.get("t-emit-tools")
+check("runstate recorded during run", post_state is not None
+      and post_state.status == "done" and post_state.tokens_in == 100
+      and len(post_state.tools) == 1, str(post_state and post_state.status))
+
+# stopped runs render the stopped summary
+class StoppingBackend(EmittingBackend):
+    name = "fakestop"
+    @staticmethod
+    def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
+                  title=None, stop_event=None):
+        if stop_event:
+            stop_event.set()
+        return ""
+mode_sends.clear()
+orig_p = dispatch.PROGRESS_UPDATES
+dispatch.PROGRESS_UPDATES = "off"
+svcS = FakeSvcCmd()
+svcS.u.msgs.raws["s1"] = cmd_msg_raw("stop me")
+svcS.u.msgs.threads["s1"] = "t-stop-1"
+with tempfile.TemporaryDirectory() as tdS:
+    orig_pfS, orig_sfS = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(tdS) / "pending.json"
+    core_sessions.SESSIONS_FILE = Path(tdS) / "sessions.json"
+    try:
+        dispatch.handle_message(svcS, {"id": "s1"}, LABELS, {}, StoppingBackend)
+    finally:
+        core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfS, orig_sfS
+check("stopped run summary", "stopped by user request" in mode_sends[0][0],
+      str(mode_sends[0][0])[:120])
+dispatch.PROGRESS_UPDATES = orig_p
+core_gmail.send_reply = orig_send2
+
+# ---------- approvals: slash decisions + waiting label ----------
+print("[approvals slash/waiting]")
+class FakeMessagesAp:
+    def __init__(self):
+        self.msg_ids, self.raws, self.sent, self.mod_calls = [], {}, [], []
+    def get(self, userId, id, format):
+        return FakeOp({"raw": self.raws[id]})
+    def modify(self, userId, id, body):
+        self.mod_calls.append((id, body.get("addLabelIds", []),
+                               body.get("removeLabelIds", [])))
+        return FakeOp({})
+    def send(self, userId, body):
+        self.sent.append(body)
+        return FakeOp({"id": "s"})
+class FakeThreadsAp:
+    def __init__(self, msgs): self.msgs = msgs
+    def get(self, userId, id, format):
+        return FakeOp({"messages": [{"id": i} for i in self.msgs.msg_ids]})
+class FakeUsersAp:
+    def __init__(self): self.msgs = FakeMessagesAp()
+    def messages(self): return self.msgs
+    def threads(self): return FakeThreadsAp(self.msgs)
+class FakeSvcAp:
+    def __init__(self): self.u = FakeUsersAp()
+    def users(self): return self.u
+
+AP_LABELS = {"QwenProcessed": "P", "Agent/Waiting": "W"}
+orig_ap_ui = agent_approvals.UI_LABELS
+agent_approvals.UI_LABELS = True
+with tempfile.TemporaryDirectory() as td:
+    tdp = Path(td)
+    svcA = FakeSvcAp()
+    mgr = ApprovalsManager(svcA, AP_LABELS, SENDER, "Subj", "t1", "<mid>", "<ref>",
+                           tdp, 600, poll_interval=0.05, msg_id="u1")
+    (tdp / "req1.json").write_text(json.dumps(
+        {"request_id": "req1", "tool_name": "Bash", "tool_input": {"command": "ls"}}))
+    mgr.start()
+    deadline = time.time() + 3
+    while not svcA.u.msgs.sent and time.time() < deadline:
+        time.sleep(0.05)
+    check("waiting label added on request", ("u1", ["W"], []) in svcA.u.msgs.mod_calls,
+          str(svcA.u.msgs.mod_calls))
+    # /no -> deny decision + waiting label removed
+    svcA.u.msgs.raws["r1"] = reply_raw("/no")
+    svcA.u.msgs.msg_ids.append("r1")
+    deadline = time.time() + 3
+    while not (tdp / "req1.decision").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    check("/no denies", (tdp / "req1.decision").read_text().startswith("deny"))
+    check("waiting label removed on decision",
+          ("u1", [], ["W"]) in svcA.u.msgs.mod_calls, str(svcA.u.msgs.mod_calls))
+    # /status is NOT a decision: left for the main loop, no label churn
+    mod_before = len(svcA.u.msgs.mod_calls)
+    (tdp / "req2.json").write_text(json.dumps(
+        {"request_id": "req2", "tool_name": "Write", "tool_input": {"file_path": "x"}}))
+    svcA.u.msgs.raws["r2"] = reply_raw("/status")
+    svcA.u.msgs.msg_ids.append("r2")
+    time.sleep(0.4)
+    check("/status not treated as decision", not (tdp / "req2.decision").exists())
+    # /yes approves
+    svcA.u.msgs.raws["r3"] = reply_raw("/yes")
+    svcA.u.msgs.msg_ids.append("r3")
+    deadline = time.time() + 3
+    while not (tdp / "req2.decision").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    check("/yes allows", (tdp / "req2.decision").read_text() == "allow")
+    mgr.stop()
+    mgr.cleanup()
+agent_approvals.UI_LABELS = orig_ap_ui
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

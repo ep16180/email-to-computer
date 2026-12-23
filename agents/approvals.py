@@ -19,7 +19,8 @@ from email.utils import parseaddr
 from pathlib import Path
 
 from core import gmail, parse
-from core.config import ALLOWED_SENDERS, PROCESSED_LABEL
+from core.config import (ALLOWED_SENDERS, PROCESSED_LABEL, STATUS_LABELS,
+                         UI_LABELS)
 
 log = logging.getLogger("email-agent")
 
@@ -30,7 +31,7 @@ DENY_WORDS = {"no", "n", "deny", "denied", "block", "blocked", "stop", "cancel"}
 class ApprovalsManager:
     def __init__(self, svc, labels, to_addr, subject, thread_id,
                  in_reply_to, references, approvals_dir, timeout,
-                 poll_interval=2.0):
+                 poll_interval=2.0, msg_id=None):
         self.svc = svc
         self.labels = labels
         self.to_addr = to_addr
@@ -41,6 +42,11 @@ class ApprovalsManager:
         self.dir = Path(approvals_dir)
         self.timeout = timeout
         self.poll_interval = poll_interval
+        # the user message that triggered the run: gets Agent/Waiting while a
+        # gate is open (the Gmail-native "needs your input" badge)
+        self.msg_id = msg_id
+        self.waiting_label_id = (labels.get(STATUS_LABELS["waiting"])
+                                 if UI_LABELS else None)
         self._stop = threading.Event()
         self._thread = None
         self._seen_msg_ids = set()
@@ -107,9 +113,23 @@ class ApprovalsManager:
                                  self.thread_id, self.in_reply_to, self.references)
                 log.info("approval request emailed (%s: %s)",
                          request.get("tool_name"), rid)
+                self._set_waiting(True)
             except Exception:
                 log.exception("failed to email approval request %s", rid)
                 self._emailed.discard(rid)
+
+    def _set_waiting(self, add):
+        """Badge the user's message with Agent/Waiting (cosmetic; never fatal)."""
+        if not (self.waiting_label_id and self.msg_id):
+            return
+        try:
+            self.svc.users().messages().modify(
+                userId="me", id=self.msg_id,
+                body={"addLabelIds": [self.waiting_label_id] if add else [],
+                      "removeLabelIds": [] if add else [self.waiting_label_id]},
+            ).execute()
+        except Exception:
+            log.exception("approvals: waiting-label update failed")
 
     def _handle_replies(self):
         for msg_id in self._list_thread_msg_ids():
@@ -128,10 +148,13 @@ class ApprovalsManager:
                 continue  # our own updates, or non-allowlisted noise
             text = parse.strip_quoted(parse.extract_body(msg)).strip()
             word = text.split()[0].lower().strip(".,!:") if text else ""
+            # a "/"-prefixed word is a command: /yes /no /stop still count as
+            # decisions, but /status etc. fall through to the main loop
+            bare = word[1:] if word.startswith("/") else word
             decision = None
-            if word in ALLOW_WORDS:
+            if bare in ALLOW_WORDS:
                 decision = "allow"
-            elif word in DENY_WORDS:
+            elif bare in DENY_WORDS:
                 decision = "deny: user declined over email"
             if decision is None:
                 continue  # not a decision — leave for the main loop to process
@@ -141,6 +164,7 @@ class ApprovalsManager:
                 continue
             (self.dir / f"{rid}.decision").write_text(decision)
             gmail.mark_message(self.svc, msg_id, self.labels[PROCESSED_LABEL])
+            self._set_waiting(False)
             log.info("approval %s for %s (reply %r)", decision, rid, word)
 
     def _valid_requests(self):
