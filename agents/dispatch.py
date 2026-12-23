@@ -99,8 +99,8 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
         entry = pending_store[msg_id]
         if _send_cached_reply(svc, entry):
             log.info("replied to thread %s (retry)", entry["thread_id"])
-            pending.delete_pending(msg_id)
             gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
+            pending.delete_pending(msg_id)
             return
         entry["attempts"] += 1
         pending.save_pending(pending_store)
@@ -253,9 +253,11 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
 
     if _send_cached_reply(svc, entry):
         log.info("replied to thread %s", thread_id)
+        # mark BEFORE deleting pending: if marking fails transiently, the next
+        # pass takes the retry path (cached reply, no agent re-run) instead of
+        # re-running the agent from scratch
+        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
         pending.delete_pending(msg_id)
-        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL],
-                           remove_labels=[STATUS_LABELS["active"]])
     else:
         log.warning("reply cached; will retry send (%d/%d attempts used)",
                     entry["attempts"], MAX_SEND_ATTEMPTS)
