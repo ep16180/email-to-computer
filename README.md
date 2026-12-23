@@ -214,8 +214,8 @@ URL-scheme change.
 | `/resume <n\|id> [-s]` | attach this thread to an existing opencode session; `-s` auto-summarizes it right after (confirmation + summary replies) |
 | `/delete <n\|id>` | permanently delete an opencode session (and its child sessions); Gmail threads attached to it are detached |
 | `/new` | detach this thread; next email starts a fresh session |
-| `/agents [n]` | list available agents (switchable primary modes + subagents); `/agents n` switches this thread's agent, `/agents default` resets |
-| `/models [n]` | list all available models; `/models n` switches this thread's model, `/models default` resets |
+| `/agents [n]` (alias `/agent`) | list available agents (switchable primary modes + subagents); `/agents n` switches this thread's agent, `/agents default` resets |
+| `/models [n]` (alias `/model`) | list all available models; `/models n` switches this thread's model, `/models default` resets |
 | `/help` | the command list |
 
 Commands are answered locally — no agent run, no quota. The daemon processes one message at
@@ -265,10 +265,10 @@ the email workspace as working directory; the session's original project directo
 is unchanged. Resume/delete ids are validated against the live listing (an unknown id is
 rejected — `--session` would silently create it). Requires the opencode backend.
 
-**Agent and model switching.** `/agents` lists the opencode server's available agents:
+**Agent and model switching.** `/agents` (alias `/agent`) lists the opencode server's available agents:
 switchable primary modes (numbered — e.g. `build`, `plan`) with descriptions and the current
 selection, plus visible subagents (informational — subagents run inside an agent, not as a
-primary mode). `/models` lists every model from `opencode models` (numbered, current
+primary mode). `/models` (alias `/model`) lists every model from `opencode models` (numbered, current
 marked). `/agents <n>` and `/models <n>` switch **this Gmail thread** to the nth item of the
 list the user last saw (the same snapshot binding as `/resume`, re-validated against the
 live listing); `/agents default` / `/models default` clear the override. Selections are

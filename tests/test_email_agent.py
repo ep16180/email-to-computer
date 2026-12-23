@@ -2940,6 +2940,51 @@ with tempfile.TemporaryDirectory() as tdMC:
         r = run_meta_cmd("/models", "t-q2", {}, qwen)
         check("/models needs opencode backend",
               "needs the opencode backend" in r, r[:150])
+
+        # aliases: /agent and /model behave identically to /agents and /models
+        tsAlias = {}
+        cmd_mod._agent_listing_cache.clear()
+        cmd_mod._model_listing_cache.clear()
+        r = run_meta_cmd("/agent", "t-alias", tsAlias)
+        check("/agent alias lists agents",
+              "available agent modes" in r and "build" in r and "plan" in r,
+              r[:200])
+        r = run_meta_cmd("/agent 1", "t-alias", tsAlias)
+        check("/agent alias switches agent",
+              "agent for this thread: build" in r
+              and core_sessions.session_info(tsAlias.get("t-alias"))["agent"] == "build",
+              r[:200])
+        r = run_meta_cmd("/model", "t-alias", tsAlias)
+        check("/model alias lists models",
+              "vendor/m1" in r and "vendor/m2" in r, r[:200])
+        r = run_meta_cmd("/model 2", "t-alias", tsAlias)
+        check("/model alias switches model",
+              "model for this thread: vendor/m2" in r
+              and core_sessions.session_info(tsAlias.get("t-alias"))["model"] == "vendor/m2",
+              r[:200])
+        r = run_meta_cmd("/agent default", "t-alias", tsAlias)
+        check("/agent default clears agent override",
+              "cleared" in r
+              and "agent" not in core_sessions.session_info(tsAlias.get("t-alias")),
+              r[:150])
+        r = run_meta_cmd("/model default", "t-alias", tsAlias)
+        check("/model default clears model override",
+              "cleared" in r
+              and "model" not in core_sessions.session_info(tsAlias.get("t-alias")),
+              r[:150])
+        check("/agent alias flag usage",
+              "usage" in run_meta_cmd("/agent -x", "t-alias", tsAlias))
+        check("/model alias flag usage",
+              "usage" in run_meta_cmd("/model -x", "t-alias", tsAlias))
+        r = run_meta_cmd("/agent", "t-q2", {}, qwen)
+        check("/agent alias needs opencode backend",
+              "needs the opencode backend" in r, r[:150])
+        r = run_meta_cmd("/model", "t-q2", {}, qwen)
+        check("/model alias needs opencode backend",
+              "needs the opencode backend" in r, r[:150])
+        check("help mentions /agent and /model aliases",
+              "/agent" in tui_mod.render_help()[0]
+              and "/model" in tui_mod.render_help()[0])
     finally:
         core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfM, orig_sfM
 core_gmail.send_reply = orig_send_meta

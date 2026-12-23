@@ -1,5 +1,6 @@
 """Reply commands: /status /sessions /open <n> /tail [n] /stop /opencode
-/resume <n|id> /delete <n|id> /agents [n] /models [n] /new /help.
+/resume <n|id> /delete <n|id> /agents [n] /models [n] /new /help
+(/agent and /model are aliases of /agents and /models).
 
 Commands are answered locally by the daemon — no agent run, no quota. They
 are handled by the main poll loop, so while a run is executing a command
@@ -492,7 +493,8 @@ _COMMANDS = {"status": _status, "sessions": _sessions, "open": _open,
              "tail": _tail, "stop": _stop, "help": _help,
              "opencode": _opencode, "oc": _opencode,
              "resume": _resume, "delete": _delete, "new": _new,
-             "agents": _agents, "models": _models}
+             "agents": _agents, "agent": _agents,
+             "models": _models, "model": _models}
 
 
 def respond(cmd, args, ctx):
