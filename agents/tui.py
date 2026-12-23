@@ -404,8 +404,8 @@ def render_help(unknown=None):
         "/resume <n|id> [-s]  attach to an existing session (-s: auto-summarize)",
         "/delete <n|id>    delete an opencode session (and its child sessions)",
         "/new              detach this thread; next email starts a fresh session",
-        "/agents [n]       list available agents; n switches this thread's agent (alias /agent)",
-        "/models [n]       list available models; n switches this thread's model (alias /model)",
+        "/agents [n|now]   list agents / current; n switches this thread's agent (alias /agent)",
+        "/models [n|now]   list models / current; n switches this thread's model (alias /model)",
         "/help             this help",
         "",
         "Chain: command lines first, your request below — e.g.",
@@ -479,19 +479,26 @@ def render_resume(target, note=None):
         [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())
 
 
-def render_agents(primary, subagents, current=None):
+def render_agents(primary, subagents, current=None, default=None):
     """primary: switchable agents [{id,name,description,mode,hidden}];
-    subagents: non-selectable visible subagents; current: agent id or None."""
+    subagents: non-selectable visible subagents; current: thread override
+    agent id or None; default: backend default agent id or None."""
+    active = current or default
     lines = ["available agent modes (switch with /agents <n>):"]
     if not primary:
         lines.append("  (none listed)")
     for n, a in enumerate(primary, 1):
-        mark = "  <- current" if current and a["id"] == current else ""
+        mark = "  <- current" if active and a["id"] == active else ""
         lines.append(f"{n:>2}. {a['id']} — {a.get('name') or a['id']}{mark}")
         if a.get("description"):
             lines.append(f"    {_trunc(a['description'], 68)}")
     lines.append("")
-    lines.append(f"current: {current or '(opencode default)'}")
+    if current:
+        lines.append(f"current: {current} (thread override)")
+    elif default:
+        lines.append(f"current: {default} (opencode default)")
+    else:
+        lines.append("current: (opencode default)")
     if subagents:
         lines.append("")
         lines.append("subagents (run by an agent via its subagent tool — not selectable modes):")
@@ -505,6 +512,24 @@ def render_agents(primary, subagents, current=None):
     return _plain_block("agents", lines), _page(
         _header(None, "agents"), [(_pre("\n".join(lines), BODY_FG), BORDER)],
         _footer())
+
+
+def render_current_agent(active, is_override=False):
+    if active:
+        src = "thread override" if is_override else "opencode default"
+        text = f"current agent for this thread: {active} ({src})"
+    else:
+        text = "current agent for this thread: (opencode default)"
+    return render_plain_notice(text)
+
+
+def render_current_model(active, is_override=False):
+    if active:
+        src = "thread override" if is_override else "opencode default"
+        text = f"current model for this thread: {active} ({src})"
+    else:
+        text = "current model for this thread: (opencode default)"
+    return render_plain_notice(text)
 
 
 def render_agent_selected(target, reset=False, default=None):
@@ -535,7 +560,8 @@ def render_models(models, current=None, is_override=False):
         lines.append(f"{n:>3}. {m}{mark}")
     lines.append("")
     if current:
-        lines.append(f"current: {current}" + ("" if is_override else " (default)"))
+        src = "thread override" if is_override else "opencode default"
+        lines.append(f"current: {current} ({src})")
     else:
         lines.append("current: (opencode default)")
     lines.append("switch:  /models <n>")

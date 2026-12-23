@@ -2646,6 +2646,12 @@ if args == ["models"]:
     print("bad line")
     print("vendor/model-c#high")
     sys.exit(0)
+if args == ["debug", "config"]:
+    print(json.dumps([
+        {"type": "document", "path": "/fake/opencode.json",
+         "info": {"model": {"providerID": "basalt", "model": "qwen4"}}},
+    ]))
+    sys.exit(0)
 print("unexpected args", args, file=sys.stderr)
 sys.exit(2)
 """)
@@ -2668,6 +2674,29 @@ sys.exit(2)
         check("list_models parses/dedupes/filters",
               mods == ["vendor/model-a", "vendor/model-b", "vendor/model-c#high"],
               str(mods))
+        check("opencode default_agent is build",
+              opencode.default_agent == "build", opencode.default_agent)
+        orig_oc_model = opencode.CFG.get("opencode_model")
+        try:
+            opencode.CFG["opencode_model"] = None
+            check("opencode_config_model reads config default",
+                  opencode.opencode_config_model() == "basalt/qwen4",
+                  str(opencode.opencode_config_model()))
+            check("resolve_default_model uses opencode config",
+                  opencode.resolve_default_model() == "basalt/qwen4",
+                  str(opencode.resolve_default_model()))
+            opencode.CFG["opencode_model"] = "override/model"
+            check("resolve_default_model prefers config.json opencode_model",
+                  opencode.resolve_default_model() == "override/model",
+                  str(opencode.resolve_default_model()))
+            opencode.CFG["opencode_model"] = None
+            opencode.OPENCODE_BIN = str(fake_meta_fail)
+            check("opencode_config_model failure returns None",
+                  opencode.opencode_config_model() is None)
+            check("resolve_default_model failure returns None",
+                  opencode.resolve_default_model() is None)
+        finally:
+            opencode.CFG["opencode_model"] = orig_oc_model
         opencode.OPENCODE_BIN = str(fake_meta_fail)
         for fn, label in ((opencode.list_agents, "agents"),
                           (opencode.list_models, "models")):
@@ -2727,6 +2756,7 @@ class MetaBackend:
     timeout = 5
     supports_approvals = False
     default_model = "vendor/m1"
+    default_agent = "build"
     AGENTS = [
         {"id": "build", "name": "Build", "description": "Default agent",
          "mode": "primary", "hidden": False},
@@ -2793,11 +2823,29 @@ with tempfile.TemporaryDirectory() as tdMC:
         check("/agents lists primary + subagents, hides hidden",
               "build" in r and "plan" in r and "explore" in r
               and "subagents" in r and "Title" not in r
-              and "current: (opencode default)" in r, r[:300])
+              and "build - Build  <- current" in r
+              and "current: build (opencode default)" in r, r[:300])
         r = run_meta_cmd("/models", "t-ag", tsA)
         check("/models lists all models with default marked",
               "vendor/m1  <- current" in r and "vendor/m2" in r
-              and "vendor/m3" in r and "(default)" in r, r[:300])
+              and "vendor/m3" in r and "current: vendor/m1 (opencode default)" in r,
+              r[:300])
+
+        # /agents now and /models now report the current active agent/model
+        r = run_meta_cmd("/agents now", "t-ag", tsA)
+        check("/agents now reports default active agent",
+              "current agent for this thread: build (opencode default)" in r,
+              r[:200])
+        r = run_meta_cmd("/models now", "t-ag", tsA)
+        check("/models now reports default active model",
+              "current model for this thread: vendor/m1 (opencode default)" in r,
+              r[:200])
+        check("/agents now does not create a mapping", "t-ag" not in tsA,
+              str(tsA))
+        check("/agents now extra args usage",
+              "usage" in run_meta_cmd("/agents now extra", "t-ag", tsA))
+        check("/models now extra args usage",
+              "usage" in run_meta_cmd("/models now extra", "t-ag", tsA))
 
         # switch agent by number; subagents are not modes
         r = run_meta_cmd("/agents 2", "t-ag", tsA)
@@ -2832,6 +2880,24 @@ with tempfile.TemporaryDirectory() as tdMC:
               "unknown target" in run_meta_cmd("/models bogus", "t-ag", tsA))
         check("/models flag usage",
               "usage" in run_meta_cmd("/models -x", "t-ag", tsA))
+
+        # /agents now and /models now report thread overrides
+        r = run_meta_cmd("/agents now", "t-ag", tsA)
+        check("/agents now reports thread override",
+              "current agent for this thread: plan (thread override)" in r,
+              r[:200])
+        r = run_meta_cmd("/models now", "t-ag", tsA)
+        check("/models now reports thread override",
+              "current model for this thread: vendor/m2 (thread override)" in r,
+              r[:200])
+        r = run_meta_cmd("/agents", "t-ag", tsA)
+        check("/agents listing shows override current",
+              "plan - Plan  <- current" in r
+              and "current: plan (thread override)" in r, r[:300])
+        r = run_meta_cmd("/models", "t-ag", tsA)
+        check("/models listing shows override current",
+              "vendor/m2  <- current" in r
+              and "current: vendor/m2 (thread override)" in r, r[:300])
 
         # next agent run receives both overrides
         MetaBackend.RUNS = []
@@ -2962,6 +3028,14 @@ with tempfile.TemporaryDirectory() as tdMC:
               "model for this thread: vendor/m2" in r
               and core_sessions.session_info(tsAlias.get("t-alias"))["model"] == "vendor/m2",
               r[:200])
+        r = run_meta_cmd("/agent now", "t-alias", tsAlias)
+        check("/agent alias now reports thread override",
+              "current agent for this thread: build (thread override)" in r,
+              r[:200])
+        r = run_meta_cmd("/model now", "t-alias", tsAlias)
+        check("/model alias now reports thread override",
+              "current model for this thread: vendor/m2 (thread override)" in r,
+              r[:200])
         r = run_meta_cmd("/agent default", "t-alias", tsAlias)
         check("/agent default clears agent override",
               "cleared" in r
@@ -2972,6 +3046,14 @@ with tempfile.TemporaryDirectory() as tdMC:
               "cleared" in r
               and "model" not in core_sessions.session_info(tsAlias.get("t-alias")),
               r[:150])
+        r = run_meta_cmd("/agent now", "t-alias", tsAlias)
+        check("/agent alias now reports default after reset",
+              "current agent for this thread: build (opencode default)" in r,
+              r[:200])
+        r = run_meta_cmd("/model now", "t-alias", tsAlias)
+        check("/model alias now reports default after reset",
+              "current model for this thread: vendor/m1 (opencode default)" in r,
+              r[:200])
         check("/agent alias flag usage",
               "usage" in run_meta_cmd("/agent -x", "t-alias", tsAlias))
         check("/model alias flag usage",

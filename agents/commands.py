@@ -1,5 +1,5 @@
 """Reply commands: /status /sessions /open <n> /tail [n] /stop /opencode
-/resume <n|id> /delete <n|id> /agents [n] /models [n] /new /help
+/resume <n|id> /delete <n|id> /agents [n|now] /models [n|now] /new /help
 (/agent and /model are aliases of /agents and /models).
 
 Commands are answered locally by the daemon — no agent run, no quota. They
@@ -250,8 +250,32 @@ def _pref_entry(ctx):
     return entry
 
 
+def _backend_default(ctx, resolver_name, attr_name):
+    """Resolve a backend default (model/agent), tolerating resolver errors."""
+    if ctx.backend is None:
+        return None
+    resolver = getattr(ctx.backend, resolver_name, None)
+    if callable(resolver):
+        try:
+            value = resolver()
+        except Exception:
+            value = None
+        if value:
+            return str(value)
+    value = getattr(ctx.backend, attr_name, None)
+    return str(value) if value else None
+
+
+def _default_agent(ctx):
+    return _backend_default(ctx, "resolve_default_agent", "default_agent")
+
+
+def _default_model(ctx):
+    return _backend_default(ctx, "resolve_default_model", "default_model")
+
+
 def _agents(ctx, args):
-    """/agents — list available agents; /agents <n|default> switches this thread."""
+    """/agents — list agents / tell current; /agents <n|default> switches this thread."""
     lister = getattr(ctx.backend, "list_agents", None) if ctx.backend else None
     if lister is None:
         backend = ctx.backend.name if ctx.backend else "?"
@@ -259,7 +283,7 @@ def _agents(ctx, args):
             f"/agents needs the opencode backend (current: {backend})")
     if len(args) > 1 or (args and args[0].startswith("-")):
         return tui.render_plain_notice(
-            "usage: /agents [n|default]  (n from the /agents listing)")
+            "usage: /agents [n|now|default]  (n from the /agents listing)")
     if not args:
         try:
             rows = lister()
@@ -268,16 +292,24 @@ def _agents(ctx, args):
         primary, subagents = _split_agents(rows)
         _agent_listing_cache[ctx.thread_id] = (primary, time.time())
         entry = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
-        return tui.render_agents(primary, subagents, current=entry.get("agent"))
+        return tui.render_agents(primary, subagents, current=entry.get("agent"),
+                                 default=_default_agent(ctx))
     arg = args[0]
+    if arg == "now":
+        entry = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
+        override = entry.get("agent")
+        active = override or _default_agent(ctx)
+        return tui.render_current_agent(active, is_override=bool(override))
     if arg == "default":
+        default = _default_agent(ctx)
         existing = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
         if ctx.thread_id not in ctx.thread_sessions or not existing.get("agent"):
-            return tui.render_agent_selected(None, reset=True)
+            return tui.render_agent_selected(None, reset=True, default=default)
         existing.pop("agent", None)
         existing["updated"] = time.time()
         return _commit_attach(
-            ctx, existing, lambda: tui.render_agent_selected(None, reset=True),
+            ctx, existing,
+            lambda: tui.render_agent_selected(None, reset=True, default=default),
             f"thread {ctx.thread_id} agent override cleared")
     try:
         rows = lister()
@@ -289,7 +321,7 @@ def _agents(ctx, args):
         n = int(arg)
     except ValueError:
         return tui.render_plain_notice(
-            f"unknown target {arg!r} — use a number from /agents or 'default'")
+            f"unknown target {arg!r} — use a number from /agents, 'now' or 'default'")
     snap = _agent_listing_cache.get(ctx.thread_id)
     source = primary
     if snap and time.time() - snap[1] <= LISTING_TTL and n <= len(snap[0]):
@@ -311,7 +343,7 @@ def _agents(ctx, args):
 
 
 def _models(ctx, args):
-    """/models — list available models; /models <n|default> switches this thread."""
+    """/models — list models / tell current; /models <n|default> switches this thread."""
     lister = getattr(ctx.backend, "list_models", None) if ctx.backend else None
     if lister is None:
         backend = ctx.backend.name if ctx.backend else "?"
@@ -319,7 +351,7 @@ def _models(ctx, args):
             f"/models needs the opencode backend (current: {backend})")
     if len(args) > 1 or (args and args[0].startswith("-")):
         return tui.render_plain_notice(
-            "usage: /models [n|default]  (n from the /models listing)")
+            "usage: /models [n|now|default]  (n from the /models listing)")
     if not args:
         try:
             rows = lister()
@@ -328,11 +360,16 @@ def _models(ctx, args):
         _model_listing_cache[ctx.thread_id] = (rows, time.time())
         entry = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
         override = entry.get("model")
-        default = getattr(ctx.backend, "default_model", None)
+        default = _default_model(ctx)
         return tui.render_models(rows, current=override or default,
                                  is_override=bool(override))
     arg = args[0]
-    default = getattr(ctx.backend, "default_model", None)
+    default = _default_model(ctx)
+    if arg == "now":
+        entry = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
+        override = entry.get("model")
+        active = override or default
+        return tui.render_current_model(active, is_override=bool(override))
     if arg == "default":
         existing = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
         if ctx.thread_id not in ctx.thread_sessions or not existing.get("model"):
@@ -352,7 +389,7 @@ def _models(ctx, args):
         n = int(arg)
     except ValueError:
         return tui.render_plain_notice(
-            f"unknown target {arg!r} — use a number from /models or 'default'")
+            f"unknown target {arg!r} — use a number from /models, 'now' or 'default'")
     snap = _model_listing_cache.get(ctx.thread_id)
     source = rows
     if snap and time.time() - snap[1] <= LISTING_TTL and n <= len(snap[0]):

@@ -214,8 +214,8 @@ URL-scheme change.
 | `/resume <n\|id> [-s]` | attach this thread to an existing opencode session; `-s` auto-summarizes it right after (confirmation + summary replies) |
 | `/delete <n\|id>` | permanently delete an opencode session (and its child sessions); Gmail threads attached to it are detached |
 | `/new` | detach this thread; next email starts a fresh session |
-| `/agents [n]` (alias `/agent`) | list available agents (switchable primary modes + subagents); `/agents n` switches this thread's agent, `/agents default` resets |
-| `/models [n]` (alias `/model`) | list all available models; `/models n` switches this thread's model, `/models default` resets |
+| `/agents [n]` (alias `/agent`) | list available agents (switchable primary modes + subagents, current marked); `/agents now` reports the current active agent, `/agents n` switches this thread's agent, `/agents default` resets |
+| `/models [n]` (alias `/model`) | list all available models (current marked); `/models now` reports the current active model, `/models n` switches this thread's model, `/models default` resets |
 | `/help` | the command list |
 
 Commands are answered locally — no agent run, no quota. The daemon processes one message at
@@ -269,9 +269,14 @@ rejected — `--session` would silently create it). Requires the opencode backen
 switchable primary modes (numbered — e.g. `build`, `plan`) with descriptions and the current
 selection, plus visible subagents (informational — subagents run inside an agent, not as a
 primary mode). `/models` (alias `/model`) lists every model from `opencode models` (numbered, current
-marked). `/agents <n>` and `/models <n>` switch **this Gmail thread** to the nth item of the
-list the user last saw (the same snapshot binding as `/resume`, re-validated against the
-live listing); `/agents default` / `/models default` clear the override. Selections are
+marked). Both listings resolve and mark the **current active** value: the thread override if
+set, otherwise opencode's default (`build` for agents; `opencode_model` from `config.json`,
+else `opencode`'s own configured default model, read from `opencode debug config`).
+`/agents now` and `/models now` report just the current active agent/model and whether it is
+a thread override or the opencode default. `/agents <n>` and `/models <n>` switch **this
+Gmail thread** to the nth item of the list the user last saw (the same snapshot binding as
+`/resume`, re-validated against the live listing); `/agents default` / `/models default`
+clear the override. Selections are
 stored in the thread's `sessions.json` entry and passed to each run as `--agent` /
 `--model` (the model override also beats `opencode_model` in config). They survive `/new`
 and `/resume` in the same thread and are dropped when the thread mapping is deleted. Both

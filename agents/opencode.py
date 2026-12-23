@@ -30,6 +30,7 @@ name = "opencode"
 timeout = OPENCODE_TIMEOUT
 supports_approvals = False  # email approval gates are qwen-hook based
 default_model = CFG.get("opencode_model")
+default_agent = "build"  # opencode's built-in default primary agent
 
 
 def new_session_id():
@@ -147,6 +148,49 @@ def list_models():
         seen.add(model)
         out.append(model)
     return out
+
+
+def resolve_default_model():
+    """The model a run with no per-thread override will actually use:
+    config.json opencode_model first, else opencode's own config default."""
+    configured = CFG.get("opencode_model")
+    if configured:
+        return str(configured)
+    return opencode_config_model()
+
+
+def opencode_config_model():
+    """Best-effort read of opencode's configured default model.
+
+    `opencode debug config` lists config sources with a normalized `info`
+    object (`model: {providerID, model}` or `provider/model`). Returns None
+    on any failure — callers treat it as "opencode default unknown".
+    """
+    try:
+        proc = subprocess.run([OPENCODE_BIN, "debug", "config"],
+                              capture_output=True, text=True, timeout=15,
+                              cwd=AGENT_CWD)
+        if proc.returncode != 0:
+            return None
+        data = json.loads(proc.stdout or "[]")
+    except Exception:
+        return None
+    found = None
+    for entry in data if isinstance(data, list) else [data]:
+        info = entry.get("info") if isinstance(entry, dict) else None
+        if not isinstance(info, dict):
+            continue
+        m = info.get("model")
+        full = ""
+        if isinstance(m, str):
+            full = m.strip()
+        elif isinstance(m, dict):
+            prov = str(m.get("providerID") or m.get("provider") or "").strip()
+            mid = str(m.get("model") or m.get("modelID") or "").strip()
+            full = f"{prov}/{mid}" if prov and mid else ""
+        if full and _MODEL_RE.fullmatch(full):
+            found = full  # later config sources override earlier ones
+    return found
 
 
 def delete_session(session_id):

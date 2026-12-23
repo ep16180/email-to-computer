@@ -25,7 +25,8 @@ A backend module exposes:
     delete_session(session_id) -> None   (raises on failure)
     list_agents() -> [{id, name, description, mode, hidden}]
     list_models() -> ["provider/model", ...]
-    default_model     str | None         — configured default model (optional)
+    default_agent / resolve_default_agent() -> str | None  (optional)
+    default_model / resolve_default_model() -> str | None  (optional)
     Per-thread overrides: the thread_sessions entry may carry "agent" and
     "model" fields; dispatch passes them as agent=/model= keyword arguments
     (backends without them accept and ignore the keyword).
