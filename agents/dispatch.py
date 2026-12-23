@@ -118,8 +118,8 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
                 continue
             ATTACHMENT_DIR.mkdir(exist_ok=True)
             path = ATTACHMENT_DIR / f"{thread_id[:8]}-{len(att_paths)}-{name}"
+            att_paths.append(path)  # before write: cleanup covers partial writes
             path.write_bytes(data)
-            att_paths.append(path)
             log.info("attachment saved: %s (%d bytes)", name, len(data))
     except Exception:
         # don't leave half-saved attachments behind when extraction fails

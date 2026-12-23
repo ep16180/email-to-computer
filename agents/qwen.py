@@ -16,8 +16,8 @@ from pathlib import Path
 
 from core import parse
 from core.config import (AGENT_CWD, APPROVAL_MODE, APPROVAL_TIMEOUT,
-                         APPROVAL_TOOLS, PERMISSION_MODE, QWEN_TIMEOUT,
-                         CFG, ROOT)
+                         APPROVALS_DIR, APPROVAL_TOOLS, PERMISSION_MODE,
+                         QWEN_TIMEOUT, CFG, ROOT)
 
 _tool_input_summary = parse.summarize_tool_input
 
@@ -97,6 +97,9 @@ def _consume_stream(proc, prompt, on_event=None):
         # it only fires when the run genuinely exceeds the timeout budget
         if finished.wait(QWEN_TIMEOUT):
             return
+        if proc.poll() is not None:  # exited on its own just in time
+            finished.set()
+            return
         timed_out.set()
         proc.kill()
 
@@ -142,8 +145,10 @@ def _consume_stream(proc, prompt, on_event=None):
 
     rc = proc.wait()
     stderr_thread.join(timeout=5)
-    # a kill racing a normal exit must not fake a timeout when we have an answer
-    if timed_out.is_set() and result_text is None:
+    # a watchdog kill (rc!=0) is a genuine timeout: raise instead of falling
+    # into the json fallback, which would re-run the agent and duplicate
+    # tool side-effects; a normal exit racing the watchdog (rc==0) is fine
+    if timed_out.is_set() and rc != 0:
         raise subprocess.TimeoutExpired(proc.args, QWEN_TIMEOUT)
     if rc != 0:
         stderr_tail = "".join(stderr_chunks)[-2000:]
@@ -219,7 +224,8 @@ def run_qwen(prompt, session_id, resume, attachments=(), on_event=None):
                           timeout=QWEN_TIMEOUT, env=env)
     if proc.returncode != 0 and resume:
         log.warning("qwen --resume failed (rc=%s), starting fresh session", proc.returncode)
-        return run_qwen(prompt, session_id, resume=False, attachments=attachments)
+        return run_qwen(prompt, session_id, resume=False, attachments=attachments,
+                        on_event=on_event)
     if proc.returncode != 0:
         raise RuntimeError(f"qwen exited {proc.returncode}: {proc.stderr[-2000:]}")
     return parse_qwen_output(proc.stdout)

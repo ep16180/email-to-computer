@@ -92,6 +92,9 @@ def _consume_stream(proc, on_event=None):
         # it only fires when the run genuinely exceeds the timeout budget
         if finished.wait(OPENCODE_TIMEOUT):
             return
+        if proc.poll() is not None:  # exited on its own just in time
+            finished.set()
+            return
         timed_out.set()
         proc.kill()
 
@@ -133,8 +136,9 @@ def _consume_stream(proc, on_event=None):
 
     rc = proc.wait()
     stderr_thread.join(timeout=5)
-    # a kill racing a normal exit must not fake a timeout when we have an answer
-    if timed_out.is_set() and not answer_parts:
+    # a watchdog kill (rc!=0) is a genuine timeout; a normal exit racing the
+    # watchdog (rc==0) still returns whatever answer was produced
+    if timed_out.is_set() and rc != 0:
         raise subprocess.TimeoutExpired(proc.args, OPENCODE_TIMEOUT)
     if rc != 0:
         stderr_tail = "".join(stderr_chunks)[-2000:]

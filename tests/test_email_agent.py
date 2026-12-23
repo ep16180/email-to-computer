@@ -25,6 +25,7 @@ from core import config as core_config
 from core import gmail as core_gmail
 from core import parse as core_parse
 from core import sessions as core_sessions
+from core.config import APPROVALS_DIR
 
 # Hermetic fixtures: the suite must never depend on a live config.json.
 # Modules import config constants into their own namespaces, so each is
@@ -685,6 +686,9 @@ with tempfile.TemporaryDirectory() as td:
 
 # ---------- write_approval_settings ----------
 print("[approval settings injection]")
+check("_approval_env exports approvals dir (NameError regression)",
+      qwen._approval_env().get("EMAIL_AGENT_APPROVALS_DIR") == str(APPROVALS_DIR)
+      and "EMAIL_AGENT_APPROVAL_TIMEOUT" in qwen._approval_env())
 with tempfile.TemporaryDirectory() as td:
     orig_root = qwen.ROOT
     qwen.ROOT = Path(td)
