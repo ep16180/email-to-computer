@@ -26,10 +26,13 @@ _notify_last_try = 0.0  # notification retry cooldown (seconds, wall-clock)
 
 def _notify_update(svc):
     """One-time email to every allowlisted sender when a release is out."""
-    tag = version.latest_version()
+    # collapse whitespace: a hostile/compromised feed must not inject
+    # newlines into the notification's headers or body
+    tag = " ".join(str(version.latest_version() or "").split())
+    current = " ".join(str(version.CURRENT_VERSION).split())
     subject = f"email-agent update available: {tag}"
     body = (
-        f"This daemon is running email-agent v{version.CURRENT_VERSION}, "
+        f"This daemon is running email-agent v{current}, "
         f"but {tag} is published.\n\n"
         "Manual update (on the agent machine, in the repo directory):\n"
         "  git pull\n"

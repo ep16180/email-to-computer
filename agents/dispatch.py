@@ -11,12 +11,15 @@ A backend module exposes:
     supports_approvals bool           — True if the email approval gate applies
     new_session_id()   str            — fresh session identifier for the backend
     run_agent(prompt, session_id, resume, attachments=(), on_event=None, title=None,
-              stop_event=None) -> str
+              stop_event=None, session_out=None) -> str
         title: suggested session title (the email subject), for backends whose
         CLI supports naming sessions; may be ignored
         stop_event: threading.Event; when set the backend should wind the run
         down and return "" (opencode terminates its child; qwen ignores it —
         its approval gate turns /stop into a denial)
+        session_out: dict; the backend records the session id it ACTUALLY used
+        (a fresh-session fallback differs from the one passed in). dispatch
+        persists a changed id so later emails resume the live session.
 
 Event kinds passed to on_event: "text" (str), "tool" ({name, input}),
 "tool_result" ({name, output, exit, status}), "step" ({tokens, cost, reason}),
@@ -31,7 +34,7 @@ from email.utils import parseaddr
 
 from agents import commands, progress, tui, ui
 from agents.approvals import ApprovalsManager
-from core import gmail, parse, pending, runstate, sessions
+from core import gmail, parse, pending, runstate, sessions, version
 from core.config import (ALLOWED_SENDERS, APPROVAL_MODE, APPROVAL_TIMEOUT,
                          APPROVALS_DIR, ATTACHMENT_DIR, FAILED_LABEL,
                          MAX_SEND_ATTEMPTS, PROCESSED_LABEL, PROGRESS_UPDATES,
@@ -174,7 +177,8 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
     # label shows the thread as "running" on the Gmail label board
     state = runstate.begin(thread_id, subject, session_id, backend.name)
     ui.apply_status(svc, labels, msg_id, "active",
-                    remove=[STATUS_LABELS["done"], STATUS_LABELS["error"]])
+                    remove=[STATUS_LABELS["done"], STATUS_LABELS["error"],
+                            STATUS_LABELS["waiting"]])
 
     reporter = None
     if PROGRESS_UPDATES in ("tools", "all"):
@@ -203,11 +207,13 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
             msg_id_header, references, APPROVALS_DIR, APPROVAL_TIMEOUT,
             msg_id=msg_id)
         manager.start()
+    session_out = {}
     try:
         summary = backend.run_agent(prompt, session_id, resume, attachments=att_paths,
                                     on_event=on_event,
                                     title=f"email: {' '.join(subject.split())}",
-                                    stop_event=state.stop_requested)
+                                    stop_event=state.stop_requested,
+                                    session_out=session_out)
         status = "done"
     except subprocess.TimeoutExpired:
         summary = f"[agent error] {backend.name} timed out after {backend.timeout}s"
@@ -228,9 +234,22 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
         summary = "[agent stopped by user request]"
         status = "stopped"
     runstate.finish(thread_id, status)
+    # a backend fallback to a fresh session (e.g. an expired opencode id) is
+    # persisted, so the next email resumes the live session instead of
+    # burning a failed run on every message
+    used_sid = session_out.get("session_id")
+    if used_sid and used_sid != session_id:
+        info = sessions.session_info(thread_sessions.get(thread_id))
+        info["session_id"] = str(used_sid)
+        thread_sessions[thread_id] = info
+        sessions.save_sessions(thread_sessions)
+        log.info("thread %s session repaired: %s -> %s", thread_id,
+                 session_id, used_sid)
     sessions.set_status(thread_sessions, thread_id, status)
+    # a finished run clears both badges (Waiting can be left stuck by a gate
+    # that timed out without a decision)
     ui.apply_status(svc, labels, msg_id, ui.end_status(status),
-                    remove=[STATUS_LABELS["active"]])
+                    remove=[STATUS_LABELS["active"], STATUS_LABELS["waiting"]])
 
     if not summary:
         summary = "[agent returned an empty response]"
@@ -240,9 +259,16 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
 
     # the final reply is the flagship TUI summary: answer panel + tool log +
     # token footer + Gmail navigation buttons (plain part degrades gracefully)
-    plain, html_body = tui.render_summary(state, summary, status, subject=subject)
-    plain += ui.nav_footer_plain()
-    html_body += ui.nav_footer_html()
+    try:
+        plain, html_body = tui.render_summary(state, summary, status, subject=subject)
+        plain += ui.nav_footer_plain()
+        html_body += ui.nav_footer_html()
+    except Exception:
+        # a render bug must never wedge the queue: an unmarked message would
+        # be reprocessed forever, so fall back to the raw answer
+        log.exception("summary render failed; replying with the raw answer")
+        plain = (f"{summary}\n\n-- email-agent v{version.CURRENT_VERSION} --")
+        html_body = None
 
     entry = {"msg_id": msg_id, "to": sender_addr, "subject": subject,
              "reply": plain, "html": html_body, "thread_id": thread_id,

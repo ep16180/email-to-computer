@@ -36,9 +36,10 @@ def new_session_id():
 
 
 def run_agent(prompt, session_id, resume, attachments=(), on_event=None, title=None,
-              stop_event=None):
+              stop_event=None, session_out=None):
     return _run_opencode(prompt, session_id, resume, attachments=attachments,
-                         on_event=on_event, title=title, stop_event=stop_event)
+                         on_event=on_event, title=title, stop_event=stop_event,
+                         session_out=session_out)
 
 
 # ---------- opencode subprocess ----------
@@ -190,7 +191,9 @@ def _emit(on_event, kind, payload):
 
 
 def _run_opencode(prompt, session_id, resume, attachments=(), on_event=None,
-                  title=None, stop_event=None):
+                  title=None, stop_event=None, session_out=None):
+    if session_out is not None:
+        session_out["session_id"] = session_id  # refreshed on every retry
     args = build_args(session_id, attachments, title=title) + [prompt]
     proc = subprocess.Popen(
         args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -204,5 +207,6 @@ def _run_opencode(prompt, session_id, resume, attachments=(), on_event=None,
                     session_id)
         return _run_opencode(prompt, new_session_id(), resume=False,
                              attachments=attachments, on_event=on_event,
-                             title=title, stop_event=stop_event)
+                             title=title, stop_event=stop_event,
+                             session_out=session_out)
     raise RuntimeError("opencode produced no answer (see agent.log)")

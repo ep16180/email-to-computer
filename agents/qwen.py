@@ -38,10 +38,12 @@ def new_session_id():
 
 
 def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
-              title=None, stop_event=None):
+              title=None, stop_event=None, session_out=None):
     # title: qwen has no session-naming flag; accepted for interface parity.
     # stop_event: qwen runs are not interruptible mid-stream here — during an
     # approval wait, /stop (or NO) blocks the tool call via the approval gate.
+    if session_out is not None:
+        session_out["session_id"] = session_id  # qwen retries reuse the id
     return run_qwen(prompt, session_id, resume, attachments=attachments,
                     on_event=on_event)
 
@@ -143,10 +145,12 @@ def _consume_stream(proc, prompt, on_event=None):
                         content = block.get("content")
                         text = content if isinstance(content, str) else json.dumps(content)
                         log.info("done< %s", str(text)[:200])
+                        is_error = bool(block.get("is_error"))
                         _emit(on_event, "tool_result",
                               {"name": tool_names.get(block.get("tool_use_id"), "tool"),
-                               "output": str(text), "exit": None,
-                               "status": "completed"})
+                               "output": str(text),
+                               "exit": 1 if is_error else None,
+                               "status": "error" if is_error else "completed"})
             elif etype == "result":
                 result_text = ev.get("result") or ev.get("response")
     finally:

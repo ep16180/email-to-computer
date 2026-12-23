@@ -360,7 +360,7 @@ with tempfile.TemporaryDirectory() as td:
             return opencode.new_session_id()
         @staticmethod
         def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
-                      title=None, stop_event=None):
+                      title=None, stop_event=None, session_out=None):
             agent_calls.append(("opencode", session_id, resume))
             return "OPENCODE ANSWER"
 
@@ -936,6 +936,11 @@ check("md javascript link not linked", 'href="javascript' not in h
       and 'href="javascript' not in h.replace("'", '"'))
 check("md raw html escaped", "<script>" not in h and "&lt;script&gt;" in h)
 check("md empty", "(empty)" in md_mod.render_markdown(""))
+try:
+    md_mod.render_markdown("a\x000\x00b and \x000\x00")  # placeholder collision
+    check("md NUL input safe", True)
+except Exception as e:
+    check("md NUL input safe", False, repr(e))
 p_m, h_m = tui_mod.render_summary(st, "# H\n\n**b** here\n\n```\ncode\n```", "done")
 check("summary renders markdown html", "<b>b</b>" in h_m and "<pre" in h_m)
 check("summary plain keeps raw markdown", "**b**" in p_m)
@@ -1458,7 +1463,7 @@ class EmittingBackend:
         return "ses_emit1"
     @staticmethod
     def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
-                  title=None, stop_event=None):
+                  title=None, stop_event=None, session_out=None):
         if on_event:
             on_event("tool", {"name": "bash", "input": {"command": "make test"}})
             on_event("tool_result", {"name": "bash", "output": "ALL PASS", "exit": 0})
@@ -1524,7 +1529,7 @@ class StoppingBackend(EmittingBackend):
     name = "fakestop"
     @staticmethod
     def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
-                  title=None, stop_event=None):
+                  title=None, stop_event=None, session_out=None):
         if stop_event:
             stop_event.set()
         return ""
@@ -1616,6 +1621,122 @@ with tempfile.TemporaryDirectory() as td:
     mgr.stop()
     mgr.cleanup()
 agent_approvals.UI_LABELS = orig_ap_ui
+
+# ---------- review fixes (pre-push review findings) ----------
+print("[review fixes]")
+
+# /sessions HTML escapes exactly once (no &amp;amp;)
+p_rs, h_rs = tui_mod.render_sessions(
+    [(1, "Tom & <b>Jerry</b>", "done", time.time(), "ses_1", "t1")])
+check("sessions html single-escaped", "Tom &amp; &lt;b&gt;" in h_rs
+      and "&amp;amp;" not in h_rs, h_rs[-200:])
+
+# session repair: backend reports the session id it actually used
+class RepairBackend:
+    name = "repair"
+    timeout = 5
+    supports_approvals = False
+    @staticmethod
+    def new_session_id():
+        return "ses_old_bad"
+    @staticmethod
+    def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
+                  title=None, stop_event=None, session_out=None):
+        if session_out is not None:
+            session_out["session_id"] = "ses_new_good"
+        return "REPAIRED"
+
+fix_sends = []
+def capture_send5(svc, to, subject, body, thread_id, irt, refs, **kw):
+    fix_sends.append(body)
+    return {"id": "s"}
+orig_send5 = core_gmail.send_reply
+orig_prog5, orig_apmode5 = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
+core_gmail.send_reply = capture_send5
+
+svcR = FakeSvcCmd()
+svcR.u.msgs.raws["r-repair"] = cmd_msg_raw("fix me")
+svcR.u.msgs.threads["r-repair"] = "t-repair"
+tsR = {}
+with tempfile.TemporaryDirectory() as tdR:
+    orig_pfR, orig_sfR = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(tdR) / "pending.json"
+    core_sessions.SESSIONS_FILE = Path(tdR) / "sessions.json"
+    try:
+        dispatch.handle_message(svcR, {"id": "r-repair"}, LABELS, tsR, RepairBackend)
+        check("session repaired in memory",
+              core_sessions.session_info(tsR.get("t-repair", {}))["session_id"] == "ses_new_good",
+              str(tsR))
+        check("session repair persisted to disk",
+              core_sessions.session_info(
+                  core_sessions.load_sessions().get("t-repair", {}))["session_id"]
+              == "ses_new_good")
+    finally:
+        core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfR, orig_sfR
+
+# render failure must not wedge the queue: plain fallback reply
+orig_render5 = tui_mod.render_summary
+def boom_render(*a, **k):
+    raise RuntimeError("render exploded")
+tui_mod.render_summary = boom_render
+fix_sends.clear()
+svcF = FakeSvcCmd()
+svcF.u.msgs.raws["r-frag"] = cmd_msg_raw("fragile")
+svcF.u.msgs.threads["r-frag"] = "t-frag"
+with tempfile.TemporaryDirectory() as tdF:
+    orig_pfF, orig_sfF = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(tdF) / "pending.json"
+    core_sessions.SESSIONS_FILE = Path(tdF) / "sessions.json"
+    try:
+        dispatch.handle_message(svcF, {"id": "r-frag"}, LABELS, {}, EmittingBackend)
+    finally:
+        core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfF, orig_sfF
+check("render failure -> plain fallback reply",
+      fix_sends and "FINAL EMITTED ANSWER" in fix_sends[0]
+      and "email-agent v" in fix_sends[0], str(fix_sends)[:150])
+tui_mod.render_summary = orig_render5
+core_gmail.send_reply = orig_send5
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog5, orig_apmode5
+
+# multi-gate: the Waiting badge stays until the LAST gate is decided
+AP_LABELS2 = {"QwenProcessed": "P", "Agent/Waiting": "W"}
+orig_ap_ui2 = agent_approvals.UI_LABELS
+agent_approvals.UI_LABELS = True
+with tempfile.TemporaryDirectory() as td:
+    tdp = Path(td)
+    svcA2 = FakeSvcAp()
+    mgr2 = ApprovalsManager(svcA2, AP_LABELS2, SENDER, "Subj2", "t1", "<mid>", "<ref>",
+                            tdp, 600, poll_interval=0.05, msg_id="u1")
+    (tdp / "req1.json").write_text(json.dumps(
+        {"request_id": "req1", "tool_name": "Bash", "tool_input": {"command": "a"}}))
+    (tdp / "req2.json").write_text(json.dumps(
+        {"request_id": "req2", "tool_name": "Write", "tool_input": {"file_path": "b"}}))
+    mgr2.start()
+    deadline = time.time() + 3
+    while len(svcA2.u.msgs.sent) < 2 and time.time() < deadline:
+        time.sleep(0.05)
+    svcA2.u.msgs.raws["d1"] = reply_raw("yes")
+    svcA2.u.msgs.msg_ids.append("d1")
+    deadline = time.time() + 3
+    while not (tdp / "req1.decision").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    check("first gate decided", (tdp / "req1.decision").read_text() == "allow")
+    check("badge kept while a gate is open",
+          not [c for c in svcA2.u.msgs.mod_calls if c[0] == "u1" and c[2]],
+          str(svcA2.u.msgs.mod_calls))
+    svcA2.u.msgs.raws["d2"] = reply_raw("yes")
+    svcA2.u.msgs.msg_ids.append("d2")
+    deadline = time.time() + 3
+    while not any(c[0] == "u1" and c[2] for c in svcA2.u.msgs.mod_calls) \
+            and time.time() < deadline:
+        time.sleep(0.05)
+    check("badge cleared when last gate decided",
+          any(c[0] == "u1" and c[2] == ["W"] for c in svcA2.u.msgs.mod_calls),
+          str(svcA2.u.msgs.mod_calls))
+    mgr2.stop()
+    mgr2.cleanup()
+agent_approvals.UI_LABELS = orig_ap_ui2
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

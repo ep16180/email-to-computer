@@ -86,7 +86,10 @@ def _inline(escaped):
 
 def render_markdown(text):
     """Return a Gmail-safe HTML fragment for Markdown source text."""
-    lines = str(text or "").replace("\t", "    ").splitlines()
+    # NUL is the placeholder sentinel for _inline: strip literal NULs from the
+    # input so they can never collide with (or index past) the slot table
+    text = str(text or "").replace("\t", "    ").replace("\x00", "")
+    lines = text.splitlines()
     out = []
     para = []       # pending paragraph lines
     fence = []      # pending fenced-code lines

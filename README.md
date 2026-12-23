@@ -241,6 +241,9 @@ exists, it:
    `services/install-service.sh`) restarts it on the new code. Any guard failure (dirty
    tree, merge needed, pip error) leaves the daemon running with reminders instead.
    **`auto_update` requires the service install** — a tmux/foreground run would just exit.
+    **Trust model**: the origin remote is the trust root — anyone who can push to the
+    watched repo's default branch can execute code on the agent machine (dependencies are
+    reinstalled from the pulled tree). Only enable `auto_update` on repos you control.
 
 Release checklist: bump `VERSION` in the release commit, tag `vX.Y.Z`, publish the GitHub
 release. The checks never raise into the poll loop and are skipped entirely with

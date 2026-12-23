@@ -164,7 +164,9 @@ class ApprovalsManager:
                 continue
             (self.dir / f"{rid}.decision").write_text(decision)
             gmail.mark_message(self.svc, msg_id, self.labels[PROCESSED_LABEL])
-            self._set_waiting(False)
+            if self._oldest_pending() is None:
+                # keep the badge while other gates are still open
+                self._set_waiting(False)
             log.info("approval %s for %s (reply %r)", decision, rid, word)
 
     def _valid_requests(self):

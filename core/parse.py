@@ -85,8 +85,9 @@ def extract_command(text):
     """Return (name, args) if the first non-empty line is a /command.
 
     Applied to quote-stripped bodies, so a reply above a quoted thread works.
-    Words starting with "/" are never decisions in the approval gate (see
-    agents/approvals.py), so commands and YES/NO cannot collide.
+    While an approval gate is open, "/"-prefixed decision words (/yes, /no,
+    /stop) count as decisions; other "/"-commands fall through to the main
+    loop (see agents/approvals.py), so commands and YES/NO cannot collide.
     """
     if not text:
         return None, []

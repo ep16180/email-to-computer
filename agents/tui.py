@@ -340,14 +340,12 @@ def render_sessions(rows):
             _header(None, "sessions"), [(_pre("\n".join(lines), BODY_FG), BORDER)],
             _footer())
     lines = []
-    html_lines = []
     for n, title, status, updated, sid, _tid in rows:
         when = _clock(updated) if updated else "?"
         title_text = _trunc(title, 40)
         lines.append(f"{n:>2}. {sid}  [{status or '?'}]  {when}  {title_text}")
-        html_lines.append(f"{n:>2}. {sid}  [{_e(status or '?')}]  {when}  "
-                          f"{_e(title_text)}")
-    body = "\n".join(html_lines)
+    # _pre() escapes once — rows must stay raw or entities double-escape
+    body = "\n".join(lines)
     return _plain_block("sessions", lines), _page(
         _header(None, f"{len(rows)} session(s)"), [(_pre(body, BODY_FG), BORDER)],
         _footer())
@@ -401,7 +399,7 @@ def render_help(unknown=None):
         "/sessions         list agent sessions, most recently active first",
         "/open <n>         details for session #n from /sessions",
         "/tail [n]         last n recorded events (default 10)",
-        "/stop             request stop of the current run",
+        "/stop             request stop (between runs; immediate during approvals)",
         "/help             this help",
         "",
         "Approvals: reply YES or NO to an approval email (also /yes, /no).",

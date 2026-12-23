@@ -85,7 +85,7 @@ def mark_notified():
 
 
 def update_reminder():
-    """Full reminder line (notification email / logs).'' when up to date."""
+    """Full reminder line (notification email / logs); '' when up to date."""
     with _lock:
         if not _state["available"]:
             return ""

@@ -41,6 +41,9 @@ class ProgressDigest:
         self._buf = []
         self._last_flush = time.time()
         self._lock = threading.Lock()
+        # serialises sends: the ticker thread and the event path share one
+        # (not thread-safe) googleapiclient service object
+        self._flush_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
 
@@ -93,11 +96,12 @@ class ProgressDigest:
             batch = self._buf[:]
             self._buf.clear()
             self._last_flush = time.time()
-        try:
-            plain, html = tui.render_digest(self.state, batch, self.mode)
-            gmail.send_reply(self.svc, self.to_addr, self.subject, plain,
-                             self.thread_id, self.in_reply_to, self.references,
-                             html=html)
-            log.info("progress digest sent (%d buffered events)", len(batch))
-        except Exception:
-            log.exception("progress digest send failed (run continues)")
+        with self._flush_lock:
+            try:
+                plain, html = tui.render_digest(self.state, batch, self.mode)
+                gmail.send_reply(self.svc, self.to_addr, self.subject, plain,
+                                 self.thread_id, self.in_reply_to, self.references,
+                                 html=html)
+                log.info("progress digest sent (%d buffered events)", len(batch))
+            except Exception:
+                log.exception("progress digest send failed (run continues)")
