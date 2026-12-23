@@ -160,7 +160,8 @@ call (narration before a tool call is treated as process noise and dropped).
 The whole UI lives inside Gmail — no external links, nothing installed on the client
 machine (a browser with webmail is the entire client). Three layers:
 
-**1. Label board.** With `ui_labels` enabled the daemon creates and maintains:
+**1. Label board.** With `ui_labels` enabled the daemon creates and maintains, **in its
+own mailbox**:
 
 | Label | Meaning |
 |---|---|
@@ -169,22 +170,30 @@ machine (a browser with webmail is the entire client). Three layers:
 | `Agent/Waiting` | an approval gate is open — needs your input (unread count = badge) |
 | `Agent/Done` / `Agent/Error` | the last run finished / failed |
 
-One-time client-side setup (optional but recommended): create saved searches for
-`label:Agent`, `label:Agent/Waiting` and `is:unread label:Agent` — they become your
-navigation menu.
+Gmail labels are per-account, and replies land in the *sender's* mailbox — so if you read
+agent mail somewhere other than the daemon's mailbox (the normal setup), labels there are
+impossible for the daemon to set. Two options: the nav buttons below use `from:` searches
+that work in any mailbox with zero setup, or once, in your own Gmail, create a filter
+*from: the daemon address → apply label `Agent`* (plus `Agent/Active`, `Agent/Waiting`…)
+to get the same sidebar board.
 
 **2. TUI-style emails.** Final replies and progress digests are `multipart/alternative`:
 the HTML part renders a monospace terminal-flavoured layout (session header bar, tool-call
-panels with output tails, token/cost footer); the plain part carries the same information
-in ASCII. Rendering follows Gmail's official CSS constraints: every critical style is
-inlined (the clipped-message view drops `<style>` blocks), box art is hard-wrapped at 72
-columns (`<pre>` becomes `pre-wrap`), and a `color-scheme: light only` meta tag keeps
-mobile dark-mode from inverting the colors.
+panels with output tails, token/cost footer **and read/write tok/s averages**). The agent's
+Markdown answers are rendered as styled HTML — headings, bold/italic, lists, inline code,
+fenced code blocks, links — with every style inline; the plain part carries the raw
+Markdown source in ASCII, so non-HTML clients degrade gracefully. Rendering follows
+Gmail's official CSS constraints: critical styles are inlined (the clipped-message view
+drops `<style>` blocks), box art is hard-wrapped at 72 columns (`<pre>` becomes `pre-wrap`),
+and a `color-scheme: light only` meta tag keeps mobile dark-mode from inverting colors.
 
-**3. In-Gmail buttons.** Every summary reply ends with navigation that stays inside Gmail:
-`#search/` fragment links open label views in the current tab, and "New task" opens Gmail's
-own composer prefilled for the daemon (`ui_daemon_address`). The raw URLs are also rendered
-as visible text, so navigation survives any Gmail URL-scheme change.
+**3. In-Gmail buttons.** Every summary reply ends with navigation that stays inside Gmail
+and works in *any* mailbox (the daemon's labels only exist in the daemon's own):
+**Agent mail** (`from:<daemon>` search = your session list), **Approvals** (finds open
+approval requests), and **New task** (opens Gmail's own composer prefilled for the daemon,
+`ui_daemon_address`). All are `#search/`-fragment or compose URLs that never leave Gmail,
+and the raw URLs are also rendered as visible text so navigation survives any Gmail
+URL-scheme change.
 
 ### Reply commands
 

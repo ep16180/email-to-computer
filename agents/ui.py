@@ -37,15 +37,21 @@ def compose_url(to_addr, subject="", body=""):
 
 
 def nav_links(daemon_address=None):
-    """[(label, url)] navigation buttons; empty when the UI is disabled."""
-    if not UI_LABELS:
-        return []
-    links = [("Sessions", search_url(f"label:{SESSION_LABEL}")),
-             ("Needs input", search_url(f"label:{STATUS_LABELS['waiting']}"))]
+    """[(label, url)] in-Gmail navigation buttons.
+
+    Targets are from:/body searches that return results in ANY mailbox: the
+    daemon's Agent labels only exist in the daemon's own mailbox, so
+    label-based buttons would be empty wherever the user actually reads agent
+    mail (the allowlisted sender's inbox). "Agent mail" is the session list
+    there; "Approvals" finds the approval requests (their body carries the
+    word "approval"); "New task" opens a prefilled compose window.
+    """
     addr = daemon_address or UI_DAEMON_ADDRESS
-    if addr:
-        links.append(("New task", compose_url(addr, "New task: ", "")))
-    return links
+    if not addr:
+        return []
+    return [("Agent mail", search_url(f"from:{addr}")),
+            ("Approvals", search_url(f"from:{addr} approval")),
+            ("New task", compose_url(addr, "New task: ", ""))]
 
 
 def nav_footer_html(daemon_address=None):

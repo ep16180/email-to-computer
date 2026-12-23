@@ -913,6 +913,56 @@ txt, kept, total = tui_mod._output_tail(long_out)
 check("output tail truncates", total == 100 and kept < 100 and "line0" in txt
       and "line99" in txt and "…" in txt, str(kept))
 
+# ---------- markdown rendering ----------
+print("[markdown rendering]")
+from agents import md as md_mod
+h = md_mod.render_markdown(
+    "# Title\n\nSome **bold** and *ital* and `code`.\n\n"
+    "- item one\n- item two\n1. first\n2. second\n\n"
+    "```python\nprint('hi')\n```\n\n"
+    "> quoted\n\n---\n\n"
+    "[link](https://example.com) and [bad](javascript:alert(1))\n\n"
+    "<script>alert(2)</script>")
+check("md heading styled", "Title" in h and "font-weight:bold" in h)
+check("md bold/italic", "<b>bold</b>" in h and "<i>ital</i>" in h)
+check("md code span", ">code<" in h and "background:#f0f2f5" in h)
+check("md fenced block", "<pre" in h and "print('hi')" in h)
+check("md bullets", h.count("•") == 2, str(h.count("•")))
+check("md ordered list", ">1.</span> first" in h, h[:200])
+check("md quote", "quoted" in h and "border-left:3px solid" in h)
+check("md hr", "border-top:1px solid" in h)
+check("md http link kept", 'href="https://example.com"' in h)
+check("md javascript link not linked", 'href="javascript' not in h
+      and 'href="javascript' not in h.replace("'", '"'))
+check("md raw html escaped", "<script>" not in h and "&lt;script&gt;" in h)
+check("md empty", "(empty)" in md_mod.render_markdown(""))
+p_m, h_m = tui_mod.render_summary(st, "# H\n\n**b** here\n\n```\ncode\n```", "done")
+check("summary renders markdown html", "<b>b</b>" in h_m and "<pre" in h_m)
+check("summary plain keeps raw markdown", "**b**" in p_m)
+
+# ---------- tok/s rates ----------
+print("[tok/s rates]")
+stR2 = runstate_mod.begin("t-rates", "s", "ses_r2", "opencode")
+base_t = time.time()
+runstate_mod.record(stR2, "step", {"tokens": {"input": 1000, "output": 50}, "cost": 0,
+                                   "t": (base_t + 2.0) * 1000})
+runstate_mod.record(stR2, "step", {"tokens": {"input": 2000, "output": 100}, "cost": 0,
+                                   "t": (base_t + 4.0) * 1000})
+check("rate samples collected", len(stR2.rates_in) == 2 and len(stR2.rates_out) == 2,
+      str((stR2.rates_in, stR2.rates_out)))
+rl = tui_mod.rate_line(stR2)
+check("rate line has read+write avg/min/max",
+      all(tok in rl for tok in ("read", "write", "tok/s", "min", "max")), rl)
+p_f, h_f = tui_mod.render_summary(stR2, "x", "done")
+check("summary footer shows rates", "tok/s" in p_f and "tok/s" in h_f, p_f[-160:])
+p_st, h_st = tui_mod.render_status(stR2, {})
+check("status panel shows rates", "rates:" in p_st and "tok/s" in p_st)
+stR3 = runstate_mod.begin("t-rates3", "s", "ses_r3", "opencode")
+runstate_mod.record(stR3, "step", {"tokens": {"input": 10, "output": 5}})
+check("step without timestamp does not crash", stR3.steps == 1)
+check("no rates -> empty line", tui_mod.rate_line(runstate_mod.get("t-rates3")) == ""
+      or "tok/s" not in tui_mod.rate_line(runstate_mod.get("t-rates3")))
+
 # ---------- ui: urls + label board ----------
 print("[ui urls/labels]")
 check("search_url encodes query",
@@ -923,21 +973,22 @@ u = ui_mod.compose_url("a@b.c", "New task: ", "line1\nline2")
 check("compose_url params", "view=cm" in u and "to=a%40b.c" in u
       and "su=New%20task%3A%20" in u and "body=line1%0Aline2" in u, u)
 orig_ui_labels, orig_daemon = ui_mod.UI_LABELS, ui_mod.UI_DAEMON_ADDRESS
-ui_mod.UI_LABELS = True
 links = ui_mod.nav_links("daemon@example.com")
-check("nav links", [label for label, _ in links] == ["Sessions", "Needs input", "New task"],
+check("nav links", [label for label, _ in links] == ["Agent mail", "Approvals", "New task"],
       str(links))
 check("nav links use gmail-internal urls",
       all(l[1].startswith("https://mail.google.com/") for l in links))
+check("agent mail searches the daemon address (works in any mailbox)",
+      "from%3Adaemon%40example.com" in links[0][1], links[0][1])
+check("approvals search finds approval emails", "approval" in links[1][1], links[1][1])
 ui_mod.UI_DAEMON_ADDRESS = "d@example.com"
 check("nav falls back to configured daemon address",
       "New task" in [label for label, _ in ui_mod.nav_links()])
-ui_mod.UI_LABELS = False
-check("nav empty when ui_labels off", ui_mod.nav_links() == [])
-check("nav footer html empty when off", ui_mod.nav_footer_html() == "")
-ui_mod.UI_LABELS = True
+ui_mod.UI_DAEMON_ADDRESS = None
+check("nav empty without a daemon address", ui_mod.nav_links() == [])
+ui_mod.UI_DAEMON_ADDRESS = "d@example.com"
 foot_html = ui_mod.nav_footer_html("d@example.com")
-check("nav footer html renders", "<a href=" in foot_html and "Sessions" in foot_html)
+check("nav footer html renders", "<a href=" in foot_html and "Agent mail" in foot_html)
 check("nav footer plain renders", "New task:" in ui_mod.nav_footer_plain("d@example.com"))
 ui_mod.UI_LABELS, ui_mod.UI_DAEMON_ADDRESS = orig_ui_labels, orig_daemon
 

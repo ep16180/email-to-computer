@@ -17,6 +17,7 @@ import html as _html
 import textwrap
 from datetime import datetime
 
+from agents import md
 from core import parse
 
 COLS = 72  # hard-wrap width: pre-wrap reflows anything wider
@@ -145,14 +146,30 @@ def _fit(line):
     return line if len(line) <= COLS else line[:COLS - 1] + "…"
 
 
+def rate_line(state):
+    """'read 1,234 tok/s (min …, max …) · write 45 tok/s (…)' or ''."""
+    if state is None:
+        return ""
+    parts = []
+    for label, rates in (("read", state.rates_in), ("write", state.rates_out)):
+        if rates:
+            parts.append(f"{label} {sum(rates) / len(rates):,.0f} tok/s "
+                         f"(min {min(rates):,.0f}, max {max(rates):,.0f})")
+    return " · ".join(parts)
+
+
 def _footer(state=None, extra=""):
     if state is not None:
         base = (f"tokens {state.tokens_in:,} in / {state.tokens_out:,} out · "
                 f"steps {state.steps} · cost ${state.cost:.3f}")
+        rates = rate_line(state)
+        if rates:
+            base += " · " + rates
     else:
         base = "email-agent"
     hints = "/status /sessions /tail /stop /help"
-    return _fit(f"{base} · reply {hints}" + (f" · {extra}" if extra else ""))
+    # not _fit()-truncated: rates are information, and pre-wrap reflows them
+    return f"{base} · reply {hints}" + (f" · {extra}" if extra else "")
 
 
 # ---------- event rendering ----------
@@ -240,12 +257,19 @@ def render_digest(state, batch, mode="tools"):
 
 
 def render_summary(state, answer, status="done", subject=None):
-    """Flagship final email: answer + tool log + token footer."""
+    """Flagship final email: answer + tool log + token footer.
+
+    The answer panel renders the agent's Markdown (headings, bold, lists,
+    code blocks, links) as Gmail-safe inline-styled HTML; the plain part
+    keeps the raw Markdown source, wrapped.
+    """
     status = status or (state.status if state else "done")
     answer = str(answer or "").strip() or "(empty response)"
     answer_text = "\n".join(hard_wrap(answer))
-    panels = [(_pre(answer_text, BODY_FG), GREEN if status in ("done", "stopped")
-               else RED)]
+    answer_html = (f'<div style="font-family:{MONO};font-size:13px;'
+                   f'line-height:1.55;color:{BODY_FG};word-break:break-word;">'
+                   + md.render_markdown(answer) + '</div>')
+    panels = [(answer_html, GREEN if status in ("done", "stopped") else RED)]
 
     tool_lines = []
     if state is not None:
@@ -286,6 +310,9 @@ def render_status(state, info=None):
         f"tokens:    {state.tokens_in:,} in / {state.tokens_out:,} out",
         f"cost:      ${state.cost:.3f}",
     ]
+    rates = rate_line(state)
+    if rates:
+        lines.append(f"rates:     {rates}")
     if state.stop_requested.is_set():
         lines.append("stop:      requested")
     recent = list(state.events)[-5:]
@@ -385,9 +412,12 @@ def _plain_header(state, status_word):
 
 def _plain_footer(state):
     if state is not None:
-        return (f"-- tokens {state.tokens_in:,} in / {state.tokens_out:,} out · "
-                f"steps {state.steps} · cost ${state.cost:.3f} · "
-                f"/status /sessions /tail /stop /help --")
+        base = (f"-- tokens {state.tokens_in:,} in / {state.tokens_out:,} out · "
+                f"steps {state.steps} · cost ${state.cost:.3f}")
+        rates = rate_line(state)
+        if rates:
+            base += " · " + rates
+        return base + " · /status /sessions /tail /stop /help --"
     return "-- email-agent · /status /sessions /tail /stop /help --"
 
 

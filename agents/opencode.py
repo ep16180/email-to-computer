@@ -148,7 +148,8 @@ def _consume_stream(proc, on_event=None, stop_event=None):
                 tokens = part.get("tokens") or {}
                 _emit(on_event, "step", {"tokens": tokens,
                                          "cost": part.get("cost") or 0,
-                                         "reason": part.get("reason")})
+                                         "reason": part.get("reason"),
+                                         "t": ev.get("timestamp")})
             elif etype == "error":
                 err = ev.get("error") or {}
                 error_text.append(str(err.get("message") or err))

@@ -28,6 +28,11 @@ class RunState:
         self.tokens_in = 0
         self.tokens_out = 0
         self.cost = 0.0
+        # per-step tok/s samples: "read" = input-token processing speed,
+        # "write" = output-token generation speed (opencode step_finish events)
+        self.rates_in = []
+        self.rates_out = []
+        self._last_step_t = self.started
         self.tools = []           # [{name, input, output, exit, status, t}]
         self.events = deque(maxlen=MAX_EVENTS)
         self.stop_requested = threading.Event()
@@ -111,9 +116,22 @@ def record(state, kind, payload):
             elif kind == "step":
                 state.steps += 1
                 tokens = (payload or {}).get("tokens") or {}
-                state.tokens_in += _as_int(tokens.get("input"))
-                state.tokens_out += _as_int(tokens.get("output"))
+                step_in = _as_int(tokens.get("input"))
+                step_out = _as_int(tokens.get("output"))
+                state.tokens_in += step_in
+                state.tokens_out += step_out
                 state.cost += _as_float((payload or {}).get("cost"))
+                # tok/s samples over this step's duration (event timestamps are
+                # epoch ms; fall back to wall-clock when absent)
+                t_ms = _as_float((payload or {}).get("t"))
+                t = t_ms / 1000.0 if t_ms > 0 else now
+                dur = t - state._last_step_t
+                state._last_step_t = t
+                if dur > 0.05:
+                    if step_in > 0:
+                        state.rates_in.append(step_in / dur)
+                    if step_out > 0:
+                        state.rates_out.append(step_out / dur)
     except Exception:
         # run-state bookkeeping must never break an agent run
         pass
