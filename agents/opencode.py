@@ -60,6 +60,21 @@ def build_args(session_id, attachments=(), title=None):
     return base
 
 
+def _drain_stderr(proc, chunks):
+    """Read stderr on a background thread so a chatty child can never fill
+    the pipe buffer and deadlock against our stdout-only reading."""
+    def drain():
+        try:
+            data = proc.stderr.read()
+        except (ValueError, OSError):
+            data = ""
+        if data:
+            chunks.append(data)
+    t = threading.Thread(target=drain, daemon=True)
+    t.start()
+    return t
+
+
 def _consume_stream(proc, on_event=None):
     """Consume a running `opencode run --format json` process.
 
@@ -68,50 +83,61 @@ def _consume_stream(proc, on_event=None):
     Raises subprocess.TimeoutExpired on watchdog kill.
     """
     timed_out = threading.Event()
+    finished = threading.Event()
+    stderr_chunks = []
+    stderr_thread = _drain_stderr(proc, stderr_chunks)
 
     def watchdog():
-        if not timed_out.wait(OPENCODE_TIMEOUT):
-            timed_out.set()
-            proc.kill()
+        # wait on `finished` so the thread exits as soon as the stream ends;
+        # it only fires when the run genuinely exceeds the timeout budget
+        if finished.wait(OPENCODE_TIMEOUT):
+            return
+        timed_out.set()
+        proc.kill()
 
     threading.Thread(target=watchdog, daemon=True).start()
 
     answer_parts = []   # text of the current (post-tool) segment
     error_text = []
-    for line in proc.stdout:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
-        etype = ev.get("type")
-        part = ev.get("part") or {}
-        if etype == "text":
-            text = (part.get("text") or "").strip()
-            if text:
-                log.info("agent> %s", text[:300])
-                _emit(on_event, "text", text)
-                answer_parts.append(text)
-        elif etype == "tool_use":
-            state = part.get("state") or {}
-            tool = part.get("tool") or state.get("title") or "tool"
-            tool_input = state.get("input")
-            log.info("tool> %s %s", tool, _tool_input_summary(tool_input))
-            _emit(on_event, "tool", {"name": tool, "input": tool_input})
-            # narration before a tool call is process noise, not the reply
-            answer_parts = []
-        elif etype == "error":
-            err = ev.get("error") or {}
-            error_text.append(str(err.get("message") or err))
-            log.error("opencode error event: %s", error_text[-1][:500])
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            etype = ev.get("type")
+            part = ev.get("part") or {}
+            if etype == "text":
+                text = (part.get("text") or "").strip()
+                if text:
+                    log.info("agent> %s", text[:300])
+                    _emit(on_event, "text", text)
+                    answer_parts.append(text)
+            elif etype == "tool_use":
+                state = part.get("state") or {}
+                tool = part.get("tool") or state.get("title") or "tool"
+                tool_input = state.get("input")
+                log.info("tool> %s %s", tool, _tool_input_summary(tool_input))
+                _emit(on_event, "tool", {"name": tool, "input": tool_input})
+                # narration before a tool call is process noise, not the reply
+                answer_parts = []
+            elif etype == "error":
+                err = ev.get("error") or {}
+                error_text.append(str(err.get("message") or err))
+                log.error("opencode error event: %s", error_text[-1][:500])
+    finally:
+        finished.set()
 
     rc = proc.wait()
-    if timed_out.is_set():
+    stderr_thread.join(timeout=5)
+    # a kill racing a normal exit must not fake a timeout when we have an answer
+    if timed_out.is_set() and not answer_parts:
         raise subprocess.TimeoutExpired(proc.args, OPENCODE_TIMEOUT)
     if rc != 0:
-        stderr_tail = (proc.stderr.read() or "")[-2000:]
+        stderr_tail = "".join(stderr_chunks)[-2000:]
         log.warning("opencode stream exited rc=%s: %s%s", rc, stderr_tail,
                     (" | " + " | ".join(error_text)) if error_text else "")
         return None
@@ -134,19 +160,16 @@ def _emit(on_event, kind, payload):
 def _run_opencode(prompt, session_id, resume, attachments=(), on_event=None,
                   title=None):
     args = build_args(session_id, attachments, title=title) + [prompt]
-    try:
-        proc = subprocess.Popen(
-            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, cwd=AGENT_CWD)
-        text = _consume_stream(proc, on_event)
-        if text is not None:
-            return text
-        if resume:
-            log.warning("opencode session %s failed; starting fresh session",
-                        session_id)
-            return _run_opencode(prompt, new_session_id(), resume=False,
-                                 attachments=attachments, on_event=on_event,
-                                 title=title)
-        raise RuntimeError("opencode produced no answer (see agent.log)")
-    except subprocess.TimeoutExpired:
-        raise
+    proc = subprocess.Popen(
+        args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, cwd=AGENT_CWD)
+    text = _consume_stream(proc, on_event)
+    if text is not None:
+        return text
+    if resume:
+        log.warning("opencode session %s failed; starting fresh session",
+                    session_id)
+        return _run_opencode(prompt, new_session_id(), resume=False,
+                             attachments=attachments, on_event=on_event,
+                             title=title)
+    raise RuntimeError("opencode produced no answer (see agent.log)")

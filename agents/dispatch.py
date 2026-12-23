@@ -111,15 +111,21 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
     session_id = thread_sessions[thread_id]
 
     att_paths = []
-    for name, data in parse.extract_attachments(msg):
-        if len(data) > parse.MAX_ATTACHMENT_BYTES:
-            log.warning("skipping oversized attachment %s (%d bytes)", name, len(data))
-            continue
-        ATTACHMENT_DIR.mkdir(exist_ok=True)
-        path = ATTACHMENT_DIR / f"{thread_id[:8]}-{len(att_paths)}-{name}"
-        path.write_bytes(data)
-        att_paths.append(path)
-        log.info("attachment saved: %s (%d bytes)", name, len(data))
+    try:
+        for name, data in parse.extract_attachments(msg):
+            if len(data) > parse.MAX_ATTACHMENT_BYTES:
+                log.warning("skipping oversized attachment %s (%d bytes)", name, len(data))
+                continue
+            ATTACHMENT_DIR.mkdir(exist_ok=True)
+            path = ATTACHMENT_DIR / f"{thread_id[:8]}-{len(att_paths)}-{name}"
+            path.write_bytes(data)
+            att_paths.append(path)
+            log.info("attachment saved: %s (%d bytes)", name, len(data))
+    except Exception:
+        # don't leave half-saved attachments behind when extraction fails
+        for p in att_paths:
+            p.unlink(missing_ok=True)
+        raise
 
     prompt = build_prompt(sender_addr, subject, body, len(att_paths))
 

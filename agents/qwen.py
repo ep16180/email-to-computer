@@ -65,6 +65,21 @@ def _run_stream(args, prompt, on_event=None):
     return _consume_stream(proc, prompt, on_event)
 
 
+def _drain_stderr(proc, chunks):
+    """Read stderr on a background thread so a chatty child can never fill
+    the pipe buffer and deadlock against our stdout-only reading."""
+    def drain():
+        try:
+            data = proc.stderr.read()
+        except (ValueError, OSError):
+            data = ""
+        if data:
+            chunks.append(data)
+    t = threading.Thread(target=drain, daemon=True)
+    t.start()
+    return t
+
+
 def _consume_stream(proc, prompt, on_event=None):
     """Consume a running stream-json process.
 
@@ -73,51 +88,65 @@ def _consume_stream(proc, prompt, on_event=None):
     Raises subprocess.TimeoutExpired on watchdog kill.
     """
     timed_out = threading.Event()
+    finished = threading.Event()
+    stderr_chunks = []
+    stderr_thread = _drain_stderr(proc, stderr_chunks)
 
     def watchdog():
-        if not timed_out.wait(QWEN_TIMEOUT):
-            timed_out.set()
-            proc.kill()
+        # wait on `finished` so the thread exits as soon as the stream ends;
+        # it only fires when the run genuinely exceeds the timeout budget
+        if finished.wait(QWEN_TIMEOUT):
+            return
+        timed_out.set()
+        proc.kill()
 
     threading.Thread(target=watchdog, daemon=True).start()
-    proc.stdin.write(prompt)
-    proc.stdin.close()
+    try:
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass  # child died before reading stdin; handled via rc below
 
     result_text = None
-    for line in proc.stdout:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
-        etype = ev.get("type")
-        if etype == "assistant":
-            for block in (ev.get("message") or {}).get("content", []):
-                btype = block.get("type")
-                if btype == "text" and (block.get("text") or "").strip():
-                    log.info("agent> %s", block["text"].strip()[:300])
-                    _emit(on_event, "text", block["text"].strip())
-                elif btype == "tool_use":
-                    log.info("tool> %s %s", block.get("name"),
-                             _tool_input_summary(block.get("input")))
-                    _emit(on_event, "tool",
-                          {"name": block.get("name"), "input": block.get("input")})
-        elif etype == "user":
-            for block in (ev.get("message") or {}).get("content", []):
-                if block.get("type") == "tool_result":
-                    content = block.get("content")
-                    text = content if isinstance(content, str) else json.dumps(content)
-                    log.info("done< %s", str(text)[:200])
-        elif etype == "result":
-            result_text = ev.get("result") or ev.get("response")
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            etype = ev.get("type")
+            if etype == "assistant":
+                for block in (ev.get("message") or {}).get("content", []):
+                    btype = block.get("type")
+                    if btype == "text" and (block.get("text") or "").strip():
+                        log.info("agent> %s", block["text"].strip()[:300])
+                        _emit(on_event, "text", block["text"].strip())
+                    elif btype == "tool_use":
+                        log.info("tool> %s %s", block.get("name"),
+                                 _tool_input_summary(block.get("input")))
+                        _emit(on_event, "tool",
+                              {"name": block.get("name"), "input": block.get("input")})
+            elif etype == "user":
+                for block in (ev.get("message") or {}).get("content", []):
+                    if block.get("type") == "tool_result":
+                        content = block.get("content")
+                        text = content if isinstance(content, str) else json.dumps(content)
+                        log.info("done< %s", str(text)[:200])
+            elif etype == "result":
+                result_text = ev.get("result") or ev.get("response")
+    finally:
+        finished.set()
 
     rc = proc.wait()
-    if timed_out.is_set():
+    stderr_thread.join(timeout=5)
+    # a kill racing a normal exit must not fake a timeout when we have an answer
+    if timed_out.is_set() and result_text is None:
         raise subprocess.TimeoutExpired(proc.args, QWEN_TIMEOUT)
     if rc != 0:
-        stderr_tail = (proc.stderr.read() or "")[-2000:]
+        stderr_tail = "".join(stderr_chunks)[-2000:]
         log.warning("qwen stream exited rc=%s: %s", rc, stderr_tail)
         return None
     return result_text
@@ -176,17 +205,14 @@ def run_qwen(prompt, session_id, resume, attachments=(), on_event=None):
         base += ["--settings", str(write_approval_settings())]
         env = _approval_env()
 
-    try:
-        proc = subprocess.Popen(
-            base + ["--output-format", "stream-json"] + sid_args,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, env=env)
-        text = _consume_stream(proc, prompt, on_event)
-        if text is not None:
-            return text
-        log.warning("stream-json produced no result; falling back to json format")
-    except subprocess.TimeoutExpired:
-        raise
+    proc = subprocess.Popen(
+        base + ["--output-format", "stream-json"] + sid_args,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env)
+    text = _consume_stream(proc, prompt, on_event)
+    if text is not None:
+        return text
+    log.warning("stream-json produced no result; falling back to json format")
 
     args = base + ["--output-format", "json"] + sid_args
     proc = subprocess.run(args, input=prompt, capture_output=True, text=True,

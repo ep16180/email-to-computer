@@ -421,6 +421,21 @@ sys.exit(0)
 """)
 fake_qwen.chmod(0o755)
 
+# watchdog/drain hardening: thread exits after a normal stream end, and a
+# stderr flood (>64KB pipe buffer) must not deadlock the run
+fake_qwen_flood = Path(fake_dir) / "fake-qwen-flood"
+fake_qwen_flood.write_text("""#!/usr/bin/env python3
+import json, sys
+mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
+sys.stdin.read()
+if mode == "flood":
+    sys.stderr.write("x" * 200000)  # far beyond the 64KB pipe buffer
+    print(json.dumps({"type": "result", "result": "FLOOD OK"}))
+    sys.exit(0)
+sys.exit(1)
+""")
+fake_qwen_flood.chmod(0o755)
+
 orig_timeout = qwen.QWEN_TIMEOUT
 qwen.QWEN_TIMEOUT = 5
 text = qwen._run_stream([str(fake_qwen), "ok"], "prompt")
@@ -436,6 +451,20 @@ try:
     check("watchdog kills hang", False, "no exception")
 except subprocess.TimeoutExpired:
     check("watchdog kills hang", time.time() - t0 < 5)
+qwen.QWEN_TIMEOUT = orig_timeout
+
+import threading
+base_threads = threading.active_count()
+qwen._run_stream([str(fake_qwen), "ok"], "p")
+deadline = time.time() + 2
+while threading.active_count() > base_threads and time.time() < deadline:
+    time.sleep(0.05)
+check("watchdog+drain threads exit after stream ends",
+      threading.active_count() <= base_threads, str(threading.active_count()))
+
+qwen.QWEN_TIMEOUT = 10
+flood_out = qwen._run_stream([str(fake_qwen_flood), "flood"], "p")
+check("stderr flood does not deadlock", flood_out == "FLOOD OK", repr(flood_out))
 qwen.QWEN_TIMEOUT = orig_timeout
 
 fake_qwen2 = Path(fake_dir) / "fake-qwen2"
@@ -514,6 +543,10 @@ if sid == "BAD":
     sys.exit(1)
 def ev(t, **kw):
     print(json.dumps({"type": t, **kw}))
+if sid.startswith("ses_flood"):
+    sys.stderr.write("y" * 200000)  # far beyond the 64KB pipe buffer
+    ev("text", part={"type": "text", "text": "FLOOD OC OK"})
+    sys.exit(0)
 ev("step_start", part={"type": "step-start"})
 ev("text", part={"type": "text", "text": "let me look at that"})
 ev("tool_use", part={"type": "tool", "tool": "read",
@@ -556,6 +589,13 @@ with tempfile.TemporaryDirectory() as td:
     # gets a fresh id, so this must succeed on the retry
     check("resume fail -> fresh session", out == "FINAL OPENCODE ANSWER", repr(out))
 
+    oc_timeout = opencode.OPENCODE_TIMEOUT
+    opencode.OPENCODE_TIMEOUT = 10
+    oc_flood = opencode._run_opencode("do it", "ses_flood", resume=False)
+    check("opencode stderr flood does not deadlock", oc_flood == "FLOOD OC OK",
+          repr(oc_flood))
+    opencode.OPENCODE_TIMEOUT = oc_timeout
+
     opencode.OPENCODE_TIMEOUT = 1
     t0 = time.time()
     try:
@@ -574,6 +614,14 @@ check("approval_mode default off", core_config.DEFAULTS["approval_mode"] == "off
 check("approval_tools default", core_config.DEFAULTS["approval_tools"] == ["Bash", "Write", "Edit"],
       str(core_config.DEFAULTS["approval_tools"]))
 check("agent backend default qwen", core_config.DEFAULTS["agent"] == "qwen")
+check("_as_bool strict", core_config._as_bool("false") is False
+      and core_config._as_bool("True") is True and core_config._as_bool(False) is False
+      and core_config._as_bool("off") is False and core_config._as_bool("yes") is True)
+try:
+    core_config._as_bool("maybe")
+    check("_as_bool rejects junk", False)
+except SystemExit:
+    check("_as_bool rejects junk", True)
 check("opencode defaults",
       core_config.DEFAULTS["opencode_bin"] == "opencode"
       and core_config.DEFAULTS["opencode_auto_approve"] is True

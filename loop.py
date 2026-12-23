@@ -80,14 +80,15 @@ def main():
             log.warning("approval_mode=confirm has no effect with the %s backend — "
                         "email approval gates only work with qwen (use qwen, or "
                         "opencode's own permission config)", backend.name)
-        if config.APPROVAL_TIMEOUT >= config.QWEN_TIMEOUT:
-            log.warning("approval_timeout (%ss) >= qwen_timeout (%ss): a waiting "
-                        "approval can be killed mid-wait — raise qwen_timeout",
-                        config.APPROVAL_TIMEOUT, config.QWEN_TIMEOUT)
-        for stale in config.APPROVALS_DIR.glob("*"):
-            stale.unlink(missing_ok=True)
-        log.info("approval_mode=confirm: gated tools %s, reply window %ss",
-                 config.APPROVAL_TOOLS, config.APPROVAL_TIMEOUT)
+        else:
+            if config.APPROVAL_TIMEOUT >= backend.timeout:
+                log.warning("approval_timeout (%ss) >= %s timeout (%ss): a waiting "
+                            "approval can be killed mid-wait — raise the timeout",
+                            config.APPROVAL_TIMEOUT, backend.name, backend.timeout)
+            for stale in config.APPROVALS_DIR.glob("*"):
+                stale.unlink(missing_ok=True)
+            log.info("approval_mode=confirm: gated tools %s, reply window %ss",
+                     config.APPROVAL_TOOLS, config.APPROVAL_TIMEOUT)
     while True:
         try:
             poll_once(svc, labels, thread_sessions, backend)

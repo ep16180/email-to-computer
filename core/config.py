@@ -62,6 +62,20 @@ def load_config():
     return cfg
 
 
+def _as_bool(value):
+    """Strict-ish boolean for config values: bool('false') is True in Python,
+    so a config typo would silently enable a security-relevant flag."""
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip().lower()
+    if s in ("true", "1", "yes", "on"):
+        return True
+    if s in ("false", "0", "no", "off"):
+        return False
+    raise SystemExit(f"config.json: cannot interpret {value!r} as a boolean "
+                     "(use true/false)")
+
+
 CFG = load_config()
 ALLOWED_SENDERS = {str(s).lower() for s in CFG["allowed_senders"] if "@" in str(s)}
 FROM_ADDRESS = CFG.get("from_address")
@@ -77,4 +91,4 @@ APPROVAL_MODE = str(CFG["approval_mode"]).lower()
 APPROVAL_TOOLS = [str(t) for t in CFG["approval_tools"]]
 APPROVAL_TIMEOUT = int(CFG["approval_timeout"])
 OPENCODE_TIMEOUT = int(CFG["opencode_timeout"] or CFG["qwen_timeout"])
-OPENCODE_AUTO_APPROVE = bool(CFG["opencode_auto_approve"])
+OPENCODE_AUTO_APPROVE = _as_bool(CFG["opencode_auto_approve"])
