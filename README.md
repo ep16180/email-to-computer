@@ -128,6 +128,10 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `progress_flush_seconds` | `25` | Digest flush threshold: elapsed seconds since the last digest. |
 | `ui_labels` | `true` | Maintain the `Agent` label hierarchy + status badges in Gmail. |
 | `ui_daemon_address` | `null` | Address the "New task" button composes to; defaults to `from_address`. |
+| `update_check` | `true` | Check the GitHub releases feed for newer versions (throttled, best-effort, offline-safe). |
+| `update_check_hours` | `24` | Minimum hours between release checks. |
+| `update_repo` | `"ep16180/email-to-computer"` | Repo whose latest GitHub release is the update source. |
+| `auto_update` | `false` | Apply updates in place between poll passes (see [Versioning & updates](#versioning--updates)). |
 | `approval_mode` | `"off"` | `"off"` \| `"confirm"` — gate `approval_tools` on an email reply (qwen backend only). |
 | `approval_tools` | `["Bash", "Write", "Edit"]` | Tool names gated when `approval_mode` is `"confirm"`. |
 | `approval_timeout` | `600` | Seconds a gated tool call waits for a YES/NO reply before being blocked. Must be lower than `qwen_timeout`. |
@@ -215,6 +219,32 @@ through to the main loop.
 
 Run state (`/status`, `/tail`, digests) is in-memory: rebuilt per run, lost on daemon
 restart — the mailbox stays the source of truth.
+
+## Versioning & updates
+
+Every build carries a version: the `VERSION` file at the repo root (bumped in each release
+commit), with `git describe --tags` as fallback. **Every reply footer is stamped with it**
+(`v1.2.0 · tokens … /status …`), and `/status` shows it too.
+
+When the daemon starts and on each poll pass (throttled to `update_check_hours`), it checks
+the repo's **latest GitHub release** (drafts/prereleases excluded). If a newer version
+exists, it:
+
+1. **emails the allowlisted senders once** — "email-agent update available: vX.Y.Z" with
+   manual and automatic update instructions;
+2. **adds a reminder to every reply footer** (`⬆ update: vX.Y.Z (running vA.B.C)`) until
+   the update lands;
+3. **optionally updates itself** when `auto_update: true`: at the idle point between poll
+   passes it verifies the working tree is clean (gitignored runtime state is fine), runs
+   `git pull --ff-only`, reinstalls `requirements.txt`, and exits — the supervisor
+   (launchd `KeepAlive` / systemd `Restart=always`, installed by
+   `services/install-service.sh`) restarts it on the new code. Any guard failure (dirty
+   tree, merge needed, pip error) leaves the daemon running with reminders instead.
+   **`auto_update` requires the service install** — a tmux/foreground run would just exit.
+
+Release checklist: bump `VERSION` in the release commit, tag `vX.Y.Z`, publish the GitHub
+release. The checks never raise into the poll loop and are skipped entirely with
+`update_check: false`.
 
 ### 4. Authenticate
 

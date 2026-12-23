@@ -15,14 +15,74 @@ import sys
 import time
 
 from agents import dispatch, opencode, qwen
-from core import config, gmail, sessions
+from core import config, gmail, sessions, version
 
 log = logging.getLogger("email-agent")
 
 BACKENDS = {"qwen": qwen, "opencode": opencode}
 
+_notify_last_try = 0.0  # notification retry cooldown (seconds, wall-clock)
+
+
+def _notify_update(svc):
+    """One-time email to every allowlisted sender when a release is out."""
+    tag = version.latest_version()
+    subject = f"email-agent update available: {tag}"
+    body = (
+        f"This daemon is running email-agent v{version.CURRENT_VERSION}, "
+        f"but {tag} is published.\n\n"
+        "Manual update (on the agent machine, in the repo directory):\n"
+        "  git pull\n"
+        "  .venv/bin/pip install -r requirements.txt\n"
+        "  macOS:  launchctl kickstart -k gui/$(id -u)/com.user.email-agent\n"
+        "  Linux:  systemctl --user restart email-agent\n\n"
+        'Automatic update: set "auto_update": true in config.json. The daemon '
+        "then applies git pull --ff-only + pip install itself between poll "
+        "passes and exits for the supervisor to restart it (requires the "
+        "service install).\n\n"
+        "Until updated, every reply footer carries a reminder.")
+    sent = False
+    for addr in sorted(config.ALLOWED_SENDERS):
+        try:
+            gmail.send_notice(svc, addr, subject, body)
+            sent = True
+        except Exception:
+            log.exception("update notification to %s failed", addr)
+    return sent
+
+
+def _auto_update():
+    """Opt-in self-update at the idle point between poll passes."""
+    try:
+        changed = version.run_auto_update()
+    except Exception:
+        log.exception("auto-update failed; continuing with reminders")
+        return
+    if changed:
+        log.info("auto-update applied; exiting for supervisor restart "
+                 "(launchd KeepAlive / systemd Restart=always)")
+        # SystemExit is not an Exception: it passes through the poll loop's
+        # catch-all and ends the process — the supervisor brings us back
+        sys.exit(0)
+
+
+def _update_pass(svc):
+    if not config.UPDATE_CHECK:
+        return
+    global _notify_last_try
+    available = version.maybe_check(config.UPDATE_REPO, config.UPDATE_CHECK_HOURS)
+    if not available:
+        return
+    if not version.was_notified() and time.time() - _notify_last_try >= 3600:
+        _notify_last_try = time.time()
+        if _notify_update(svc):
+            version.mark_notified()
+    if config.AUTO_UPDATE:
+        _auto_update()
+
 
 def poll_once(svc, labels, thread_sessions, backend):
+    _update_pass(svc)  # idle point: release check / notify / auto-update
     refs = gmail.fetch_unprocessed(svc)
     if not refs:
         log.debug("no unprocessed messages")
@@ -62,8 +122,8 @@ def main():
     thread_sessions = sessions.load_sessions()
     svc = gmail.make_service()
     labels = gmail.ensure_labels(svc)
-    log.info("email agent started: agent=%s from=%s allowlist=%s cwd=%s poll=%ss",
-             backend.name, config.FROM_ADDRESS or "(authenticated user)",
+    log.info("email agent started: agent=%s version=v%s from=%s allowlist=%s cwd=%s poll=%ss",
+             backend.name, version.CURRENT_VERSION, config.FROM_ADDRESS or "(authenticated user)",
              sorted(config.ALLOWED_SENDERS), config.AGENT_CWD, config.POLL_SECONDS)
     if backend.name == "qwen" and config.PERMISSION_MODE == "bypass_permissions":
         log.warning("permission_mode=bypass_permissions: the agent can read and write "

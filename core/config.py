@@ -55,6 +55,12 @@ DEFAULTS = {
     "ui_labels": True,           # maintain the Agent label hierarchy in Gmail
     "ui_daemon_address": None,   # address the "New task" button composes to;
                                  # defaults to from_address
+    "update_check": True,        # check the GitHub releases feed for new versions
+    "update_check_hours": 24,    # throttle between release checks
+    "update_repo": "ep16180/email-to-computer",  # repo whose releases are watched
+    "auto_update": False,        # apply updates in place between poll passes
+                                 # (git pull --ff-only + pip install + exit for
+                                 # supervisor restart; requires the service install)
     "approval_mode": "off",      # off | confirm — gate approval_tools on an email reply
     "approval_tools": ["Bash", "Write", "Edit"],
     "approval_timeout": 600,     # seconds a tool call waits for an approval reply
@@ -113,3 +119,7 @@ UI_LABELS = _as_bool(CFG["ui_labels"])
 UI_DAEMON_ADDRESS = CFG.get("ui_daemon_address") or FROM_ADDRESS
 PROGRESS_BATCH_EVENTS = int(CFG["progress_batch_events"])
 PROGRESS_FLUSH_SECONDS = int(CFG["progress_flush_seconds"])
+UPDATE_CHECK = _as_bool(CFG["update_check"])
+UPDATE_CHECK_HOURS = int(CFG["update_check_hours"])
+UPDATE_REPO = str(CFG["update_repo"])
+AUTO_UPDATE = _as_bool(CFG["auto_update"])

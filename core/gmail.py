@@ -87,6 +87,20 @@ def mark_message(svc, msg_id, label_id, remove_labels=()):
     ).execute()
 
 
+def send_notice(svc, to_addr, subject, body):
+    """Standalone notification email (no thread context), e.g. update alerts."""
+    notice = EmailMessage()
+    notice["To"] = to_addr
+    if FROM_ADDRESS:
+        notice["From"] = FROM_ADDRESS
+    notice["Subject"] = subject
+    notice["Date"] = formatdate(localtime=True)
+    notice["Message-ID"] = make_msgid()
+    notice.set_content(body)
+    raw = base64.urlsafe_b64encode(notice.as_bytes()).decode()
+    return svc.users().messages().send(userId="me", body={"raw": raw}).execute()
+
+
 def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references,
                html=None, label_ids=None):
     """Send an in-thread reply. With `html`, sends multipart/alternative

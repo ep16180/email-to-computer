@@ -963,6 +963,141 @@ check("step without timestamp does not crash", stR3.steps == 1)
 check("no rates -> empty line", tui_mod.rate_line(runstate_mod.get("t-rates3")) == ""
       or "tok/s" not in tui_mod.rate_line(runstate_mod.get("t-rates3")))
 
+# ---------- version + updates ----------
+print("[version + updates]")
+from core import version as version_mod
+import subprocess as _sp
+
+check("CURRENT_VERSION from VERSION file",
+      version_mod.CURRENT_VERSION and version_mod.CURRENT_VERSION != "dev",
+      version_mod.CURRENT_VERSION)
+check("version keys", version_mod._version_key("v1.2.0") == (1, 2, 0)
+      and version_mod._version_key("1.2") == (1, 2)
+      and version_mod._version_key("dev") is None
+      and version_mod._version_key("v1.2.0-rc1") == (1, 2, 0))
+
+def _reset_version_state():
+    with version_mod._lock:
+        version_mod._state.update({"latest": None, "available": False,
+                                   "last_check": 0.0, "notified": False})
+
+_reset_version_state()
+check("no update by default", version_mod.update_available() is False
+      and version_mod.reminder_short() == "" and version_mod.update_reminder() == "")
+
+def fetch_newer(url):
+    return {"tag_name": "v99.0.0"}
+check("maybe_check detects newer release",
+      version_mod.maybe_check("r", hours=0, fetch=fetch_newer) is True
+      and version_mod.latest_version() == "v99.0.0")
+check("reminder texts", "v99.0.0" in version_mod.update_reminder()
+      and "v99.0.0" in version_mod.reminder_short())
+p_u, h_u = tui_mod.render_summary(st, "ans", "done")
+check("footer carries version", f"v{version_mod.CURRENT_VERSION}" in p_u
+      and f"v{version_mod.CURRENT_VERSION}" in h_u, p_u[-120:])
+check("footer carries reminder", "v99.0.0" in p_u and "update" in p_u)
+p_d, h_d = tui_mod.render_digest(st, [("tool", {"name": "bash", "input": {}})], "tools")
+check("digest footer carries version+reminder",
+      f"v{version_mod.CURRENT_VERSION}" in p_d and "v99.0.0" in p_d)
+p_s2, _ = tui_mod.render_status(st, {})
+check("status shows version", "version:" in p_s2
+      and version_mod.CURRENT_VERSION in p_s2 and "update:" in p_s2)
+
+def fetch_older(url):
+    return {"tag_name": "v0.0.1"}
+check("older release -> no update",
+      version_mod.maybe_check("r", hours=0, fetch=fetch_older) is False
+      and version_mod.reminder_short() == "")
+
+calls = []
+def counting(url):
+    calls.append(1)
+    return {"tag_name": "v0.0.1"}
+_reset_version_state()  # clear last_check so the first call is due
+version_mod.maybe_check("r", hours=24, fetch=counting)
+version_mod.maybe_check("r", hours=24, fetch=counting)
+check("throttled to one fetch per interval", len(calls) == 1, str(calls))
+
+def fetch_fail(url):
+    raise OSError("offline")
+_reset_version_state()
+try:
+    version_mod.maybe_check("r", hours=24, fetch=fetch_fail)
+    check("fetch failure tolerated", True)
+except Exception:
+    check("fetch failure tolerated", False)
+
+# send_notice (standalone mail)
+svcN = FakeSvc()
+core_gmail.send_notice(svcN, "a@b.c", "Update!", "body text")
+sentN = svcN.u.msgs.sent[0]
+outN = message_from_bytes(base64.urlsafe_b64decode(sentN["raw"]))
+check("notice headers", outN["To"] == "a@b.c" and outN["Subject"] == "Update!")
+check("notice body", b"body text" in base64.urlsafe_b64decode(sentN["raw"]))
+check("notice has no threadId", "threadId" not in sentN)
+
+# auto-update guards against a real temp git repo (no network)
+def git_at(cwd, *args):
+    proc = _sp.run(["git", *args], cwd=str(cwd), capture_output=True,
+                   text=True, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {args}: {proc.stderr.strip()[:200]}")
+    return proc.stdout
+
+def git_init(d):
+    for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"],
+                 ["config", "user.name", "T"], ["config", "commit.gpgsign", "false"]):
+        _sp.run(["git", *args], cwd=str(d), check=True, capture_output=True, timeout=30)
+
+with tempfile.TemporaryDirectory() as td:
+    tdp = Path(td)
+    origin, work = tdp / "origin", tdp / "work"
+    origin.mkdir()
+    work.mkdir()
+    git_init(origin)
+    (origin / "README.md").write_text("v1\n")
+    (origin / "requirements.txt").write_text("# deps\n")
+    _sp.run(["git", "add", "-A"], cwd=str(origin), check=True, capture_output=True)
+    _sp.run(["git", "commit", "-qm", "c1"], cwd=str(origin), check=True, capture_output=True)
+    _sp.run(["git", "clone", "-q", str(origin), str(work)], check=True, capture_output=True)
+    # upstream moves ahead
+    (origin / "VERSION").write_text("2.0.0\n")
+    _sp.run(["git", "add", "-A"], cwd=str(origin), check=True, capture_output=True)
+    _sp.run(["git", "commit", "-qm", "c2"], cwd=str(origin), check=True, capture_output=True)
+
+    pip_calls = []
+    def pip_rec(path):
+        pip_calls.append(path)
+
+    # dirty tree guard: refuse to touch a repo with local modifications
+    (work / "local-change.txt").write_text("dirty\n")
+    try:
+        version_mod.run_auto_update(root=work,
+                                    git=lambda *a: git_at(work, *a),
+                                    pip_install=pip_rec)
+        check("auto-update dirty guard", False, "no exception")
+    except RuntimeError as e:
+        check("auto-update dirty guard", "clean" in str(e), str(e))
+    (work / "local-change.txt").unlink()
+
+    changed = version_mod.run_auto_update(root=work,
+                                          git=lambda *a: git_at(work, *a),
+                                          pip_install=pip_rec)
+    check("auto-update pulls new code", changed
+          and git_at(work, "rev-parse", "HEAD").strip()
+          == git_at(origin, "rev-parse", "HEAD").strip())
+    check("auto-update installs deps",
+          pip_calls and pip_calls[-1].endswith("requirements.txt"), str(pip_calls))
+    check("work tree updated", (work / "VERSION").read_text().strip() == "2.0.0")
+
+    pip_calls.clear()
+    changed2 = version_mod.run_auto_update(root=work,
+                                           git=lambda *a: git_at(work, *a),
+                                           pip_install=pip_rec)
+    check("no-op when already up to date", changed2 is False and pip_calls == [])
+
+_reset_version_state()
+
 # ---------- ui: urls + label board ----------
 print("[ui urls/labels]")
 check("search_url encodes query",

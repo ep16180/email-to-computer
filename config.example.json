@@ -23,6 +23,10 @@
   "progress_flush_seconds": 25,
   "ui_labels": true,
   "ui_daemon_address": null,
+  "update_check": true,
+  "update_check_hours": 24,
+  "update_repo": "ep16180/email-to-computer",
+  "auto_update": false,
   "approval_mode": "off",
   "approval_tools": ["Bash", "Write", "Edit"],
   "approval_timeout": 600

@@ -18,7 +18,7 @@ import textwrap
 from datetime import datetime
 
 from agents import md
-from core import parse
+from core import parse, version
 
 COLS = 72  # hard-wrap width: pre-wrap reflows anything wider
 
@@ -160,13 +160,17 @@ def rate_line(state):
 
 def _footer(state=None, extra=""):
     if state is not None:
-        base = (f"tokens {state.tokens_in:,} in / {state.tokens_out:,} out · "
+        base = (f"v{version.CURRENT_VERSION} · "
+                f"tokens {state.tokens_in:,} in / {state.tokens_out:,} out · "
                 f"steps {state.steps} · cost ${state.cost:.3f}")
         rates = rate_line(state)
         if rates:
             base += " · " + rates
     else:
-        base = "email-agent"
+        base = f"email-agent v{version.CURRENT_VERSION}"
+    reminder = version.reminder_short()
+    if reminder:
+        base += " · " + reminder
     hints = "/status /sessions /tail /stop /help"
     # not _fit()-truncated: rates are information, and pre-wrap reflows them
     return f"{base} · reply {hints}" + (f" · {extra}" if extra else "")
@@ -309,7 +313,11 @@ def render_status(state, info=None):
         f"tools:     {len(state.tools)}",
         f"tokens:    {state.tokens_in:,} in / {state.tokens_out:,} out",
         f"cost:      ${state.cost:.3f}",
+        f"version:   v{version.CURRENT_VERSION}",
     ]
+    reminder = version.reminder_short()
+    if reminder:
+        lines.append("update:    " + reminder)
     rates = rate_line(state)
     if rates:
         lines.append(f"rates:     {rates}")
@@ -412,13 +420,18 @@ def _plain_header(state, status_word):
 
 def _plain_footer(state):
     if state is not None:
-        base = (f"-- tokens {state.tokens_in:,} in / {state.tokens_out:,} out · "
+        base = (f"-- v{version.CURRENT_VERSION} · "
+                f"tokens {state.tokens_in:,} in / {state.tokens_out:,} out · "
                 f"steps {state.steps} · cost ${state.cost:.3f}")
         rates = rate_line(state)
         if rates:
             base += " · " + rates
-        return base + " · /status /sessions /tail /stop /help --"
-    return "-- email-agent · /status /sessions /tail /stop /help --"
+    else:
+        base = f"-- email-agent v{version.CURRENT_VERSION}"
+    reminder = version.reminder_short()
+    if reminder:
+        base += " · " + reminder
+    return base + " · /status /sessions /tail /stop /help --"
 
 
 def _plain_block(title, lines):
