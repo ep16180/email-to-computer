@@ -480,6 +480,32 @@ On Linux headless servers, user services survive logout if lingering is enabled:
   path. `core/auth.py` needs a browser once — use its printed URL on any machine, or run it on
   your desktop and copy `token.json` + `credentials.json` to the server.
 
+## Admin panel (draft)
+
+A local, read-mostly web dashboard for the daemon's state — config flags,
+kill switches, approval modes, sessions, pending approvals, and a log tail.
+Stdlib only (no dependencies): it reads `config.json` / `sessions.json` /
+`approvals/` / the log directly and never touches Gmail or the agent.
+
+```bash
+python admin/panel.py                 # http://127.0.0.1:8760 (loopback)
+python admin/panel.py --tailscale     # bind to this machine's Tailscale IP
+python admin/panel.py --root <dir>    # serve a different install's data
+python admin/panel.py --port 9000     # change the port
+```
+
+- **Read-mostly:** never sends mail, never runs the agent, never starts or
+  stops the daemon. Flag toggles write `config.json` (0600) and take effect
+  the next time the daemon starts.
+- **Secrets are redacted:** `command_token` is shown as a mask + length hint
+  (`•••••••••• (N chars)`), never raw, in the API and the UI.
+- **Tailnet-only binding:** `--tailscale` binds to the Tailscale IP so only
+  your tailnet can reach it (WireGuard-encrypted); the LAN is not exposed.
+  The daemon state dot is detected from the process list, so the panel works
+  with the daemon stopped.
+
+The panel is a rough draft and is not started by the daemon or any service.
+
 ## Project layout
 
 ```
@@ -503,6 +529,7 @@ email-agent/
 │   ├── commands.py    #   reply commands (/status /sessions /open /tail /stop /help)
 │   ├── approval_gate.py  # PreToolUse hook: writes a request, waits for a decision
 │   └── approvals.py   #   bridges approval requests/decisions to the email thread
+├── admin/             # local admin dashboard (draft): panel.py + index.html
 ├── tests/
 │   └── test_email_agent.py   # offline test suite (no network, no mailbox)
 ├── setup.sh           # venv + deps + config scaffold

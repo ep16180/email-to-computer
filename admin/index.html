@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Email Agent — Admin Panel</title>
+<style>
+  :root {
+    --bg: #0d1117; --card: #161b22; --border: #30363d;
+    --text: #e6edf3; --muted: #8b949e;
+    --green: #3fb950; --red: #f85149; --amber: #d29922; --blue: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 14px 22px; border-bottom: 1px solid var(--border);
+    background: var(--card); position: sticky; top: 0; z-index: 5;
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 2px 10px; border-radius: 999px; font-size: 12px;
+    border: 1px solid var(--border); color: var(--muted); background: var(--bg);
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  .dot.on { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .dot.off { background: var(--red); }
+  .dot.other { background: var(--amber); }
+  .spacer { flex: 1; }
+  main { max-width: 1100px; margin: 0 auto; padding: 22px; }
+  h2 {
+    font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--muted); margin: 26px 0 10px; font-weight: 600;
+  }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+  .card, .panel {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px;
+  }
+  .card h3 { margin: 0 0 12px; font-size: 14px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 10px 0; }
+  .row label { color: var(--muted); font-size: 13px; }
+  select, input[type="number"] {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 8px; font-size: 13px;
+  }
+  input[type="number"] { width: 90px; }
+  /* toggle switch */
+  .switch { position: relative; display: inline-block; width: 42px; height: 24px; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0; background: var(--border); border-radius: 999px;
+    transition: .15s; cursor: pointer;
+  }
+  .slider:before {
+    content: ""; position: absolute; height: 18px; width: 18px; left: 3px; top: 3px;
+    background: var(--text); border-radius: 50%; transition: .15s;
+  }
+  .switch input:checked + .slider { background: var(--green); }
+  .switch input:checked + .slider:before { transform: translateX(18px); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px;
+       border-bottom: 1px solid var(--border); }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  .badge {
+    display: inline-block; padding: 1px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; border: 1px solid;
+  }
+  .badge.green { color: var(--green); border-color: var(--green); }
+  .badge.red { color: var(--red); border-color: var(--red); }
+  .badge.amber { color: var(--amber); border-color: var(--amber); }
+  .badge.blue { color: var(--blue); border-color: var(--blue); }
+  .badge.gray { color: var(--muted); border-color: var(--border); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  pre#logs {
+    background: #010409; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; overflow: auto; max-height: 420px; margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  button {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 12px; font-size: 13px; cursor: pointer;
+  }
+  button:hover { border-color: var(--muted); }
+  .empty { color: var(--muted); font-style: italic; padding: 8px 0; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  #toast {
+    position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%);
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 18px; font-size: 13px; opacity: 0; pointer-events: none;
+    transition: opacity .2s; z-index: 10; max-width: 80vw;
+  }
+  #toast.show { opacity: 1; }
+  #toast.err { border-color: var(--red); color: var(--red); }
+  footer { color: var(--muted); font-size: 12px; text-align: center; padding: 20px; }
+  .approval-item { border-bottom: 1px solid var(--border); padding: 8px 0; }
+  .approval-item:last-child { border-bottom: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>✉️ Email Agent <span class="muted">admin panel</span></h1>
+  <span class="chip">v<span id="version">…</span></span>
+  <span class="chip"><span class="dot off" id="daemon-dot"></span><span id="daemon-text">checking…</span></span>
+  <span class="chip">backend: <span id="backend">…</span></span>
+  <span class="spacer"></span>
+  <label class="chip" style="cursor:pointer">
+    <input type="checkbox" id="auto"> auto-refresh
+  </label>
+  <button id="refresh">↻ Refresh</button>
+</header>
+
+<main>
+  <h2>Control flags <span class="muted" style="text-transform:none">(changes apply after the daemon restarts)</span></h2>
+  <div class="cards">
+    <div class="card">
+      <h3>🤖 Agent</h3>
+      <div class="row">
+        <label>Enabled <span class="muted">(kill switch)</span></label>
+        <span class="switch"><input type="checkbox" id="agent_enabled"><span class="slider"></span></span>
+      </div>
+      <div class="row">
+        <label>Approval mode <span class="muted">(tool calls)</span></label>
+        <select id="agent_approval_mode">
+          <option value="off">off</option>
+          <option value="confirm">confirm</option>
+          <option value="strict">strict</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Status</label><span id="agent-state" class="badge gray">…</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>⌨️ Terminal <span class="muted">(/terminal mode)</span></h3>
+      <div class="row">
+        <label>Enabled <span class="muted">(kill switch)</span></label>
+        <span class="switch"><input type="checkbox" id="terminal_enabled"><span class="slider"></span></span>
+      </div>
+      <div class="row">
+        <label>Approval mode <span class="muted">(per command)</span></label>
+        <select id="terminal_approval_mode">
+          <option value="off">off</option>
+          <option value="confirm">confirm</option>
+          <option value="strict">strict</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Approval timeout (s)</label>
+        <input type="number" id="terminal_approval_timeout" min="5" max="86400" step="5">
+      </div>
+      <div class="row">
+        <label>Command timeout (s)</label>
+        <span class="muted mono" id="terminal_timeout">…</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>🔐 Security</h3>
+      <div class="row">
+        <label>Command token</label>
+        <span><span id="token-state" class="badge gray">…</span>
+        <span id="token-redacted" class="mono muted"></span></span>
+      </div>
+      <div class="row">
+        <label>Allowed senders</label><span id="senders" class="mono muted">…</span>
+      </div>
+      <div class="row">
+        <label>Agent cwd</label><span id="agent_cwd" class="mono muted">…</span>
+      </div>
+      <div class="row">
+        <label>Poll interval (s)</label>
+        <input type="number" id="poll_seconds" min="2" max="3600" step="1">
+      </div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div>
+      <h2>Pending approvals</h2>
+      <div class="panel" id="approvals"><div class="empty">loading…</div></div>
+    </div>
+    <div>
+      <h2>Sessions</h2>
+      <div class="panel" id="sessions"><div class="empty">loading…</div></div>
+    </div>
+  </div>
+
+  <h2>Log snapshot <span class="muted mono" id="log-path"></span></h2>
+  <div class="panel">
+    <div class="row" style="margin:0 0 10px">
+      <label>
+        lines
+        <select id="log-lines">
+          <option>100</option>
+          <option selected>200</option>
+          <option>500</option>
+          <option>1000</option>
+        </select>
+      </label>
+      <button id="log-refresh">↻ tail log</button>
+    </div>
+    <pre id="logs">loading…</pre>
+  </div>
+
+  <h2>All settings</h2>
+  <div class="panel">
+    <details>
+      <summary id="config-summary">effective config.json (secrets redacted)</summary>
+      <div style="overflow:auto; margin-top:10px">
+        <table id="config-table"></table>
+      </div>
+    </details>
+  </div>
+
+  <footer>
+    Panel is read-mostly: it never sends mail, never runs the agent, never starts/stops the daemon.
+    Daemon state is detected from the process list. Rough draft — v1.5.0.
+  </footer>
+</main>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+let timer = null;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g,
+    (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  let body = null;
+  try { body = await res.json(); } catch (e) { /* non-JSON */ }
+  if (!res.ok) throw new Error((body && body.error) || ("HTTP " + res.status));
+  return body;
+}
+
+function toast(msg, isErr) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.className = "show" + (isErr ? " err" : "");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.className = ""; }, 3500);
+}
+
+function ago(seconds) {
+  if (!seconds || seconds <= 0) return "—";
+  if (seconds < 60) return seconds + "s ago";
+  if (seconds < 3600) return Math.floor(seconds / 60) + "m ago";
+  if (seconds < 86400) return Math.floor(seconds / 3600) + "h ago";
+  return Math.floor(seconds / 86400) + "d ago";
+}
+
+function relTime(epoch) {
+  if (!epoch) return "—";
+  return ago(Math.max(0, Math.round(Date.now() / 1000 - epoch)));
+}
+
+function modeBadge(mode) {
+  const cls = mode === "off" ? "gray" : (mode === "strict" ? "red" : "amber");
+  return `<span class="badge ${cls}">${esc(mode)}</span>`;
+}
+
+async function postFlags(patch) {
+  try {
+    const out = await api("/api/flags", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(patch),
+    });
+    const changed = Object.keys(out.changes).map((k) => `${k}=${JSON.stringify(out.changes[k])}`).join(", ");
+    toast("Saved: " + changed + " — applies after the daemon restarts");
+    renderConfig(out.config);
+  } catch (e) {
+    toast("Not saved: " + e.message, true);
+    refreshAll();  // resync UI with what's actually on disk
+  }
+}
+
+/* ------------------------------------------------------------------ */
+
+async function loadStatus() {
+  const s = await api("/api/status");
+  $("#version").textContent = s.version;
+  $("#backend").textContent = s.backend;
+  const dot = $("#daemon-dot"), text = $("#daemon-text");
+  const here = s.processes.filter((p) => p.is_this_install);
+  if (here.length) {
+    dot.className = "dot on";
+    text.textContent = "daemon running (PID " + here.map((p) => p.pid).join(", ") + ")";
+  } else if (s.other_loop_processes.length) {
+    dot.className = "dot other";
+    text.textContent = "loop.py elsewhere (not this install)";
+  } else {
+    dot.className = "dot off";
+    text.textContent = "daemon NOT running";
+  }
+  dot.title = s.processes.map((p) => `PID ${p.pid} cwd=${p.cwd || "?"}`).join("\n");
+  $("#log-path").textContent = s.log_path || "(no log file found)";
+}
+
+function renderConfig(cfg) {
+  $("#agent_enabled").checked = !!cfg.agent_enabled;
+  $("#terminal_enabled").checked = !!cfg.terminal_enabled;
+  $("#agent_approval_mode").value = cfg.agent_approval_mode;
+  $("#terminal_approval_mode").value = cfg.terminal_approval_mode;
+  $("#terminal_approval_timeout").value = cfg.terminal_approval_timeout;
+  $("#poll_seconds").value = cfg.poll_seconds;
+  $("#terminal_timeout").textContent = cfg.terminal_timeout + "s";
+  $("#agent_cwd").textContent = cfg.agent_cwd;
+  const senders = cfg.allowed_senders || [];
+  $("#senders").textContent = senders.length ? senders.length + " configured" : "NONE — agent refuses to run";
+  const tok = $("#token-state"), tokRed = $("#token-redacted");
+  if (cfg.command_token_set) {
+    tok.className = "badge green";
+    tok.textContent = "set";
+    tokRed.textContent = cfg.command_token || "";   // redacted text from the API
+  } else {
+    tok.className = "badge amber";
+    tok.textContent = "not set";
+    tokRed.textContent = "";
+  }
+  const ag = $("#agent-state");
+  if (!cfg.agent_enabled) { ag.className = "badge red"; ag.textContent = "DISABLED (kill switch)"; }
+  else if (cfg.agent_approval_mode !== "off") { ag.className = "badge amber"; ag.textContent = "enabled — approvals " + cfg.agent_approval_mode; }
+  else { ag.className = "badge green"; ag.textContent = "enabled"; }
+
+  // full settings table — secret keys included; their values arrive from the
+  // API already redacted (mask + length hint), never raw
+  const secretKeys = ["command_token"];
+  const keys = Object.keys(cfg).filter((k) => !k.startsWith("_") && !k.endsWith("_set"));
+  let html = "<tr><th>key</th><th>value</th><th>source</th></tr>";
+  for (const k of keys) {
+    const v = cfg[k];
+    const isSecret = secretKeys.includes(k);
+    let shown;
+    if (v === null || v === undefined) shown = isSecret ? "not set" : "null";
+    else shown = typeof v === "object" ? JSON.stringify(v) : String(v);
+    const fromFile = (cfg._from_file || []).includes(k);
+    html += `<tr><td class="mono">${isSecret ? "🔒 " : ""}${esc(k)}</td><td class="mono">${esc(shown.length > 120 ? shown.slice(0, 120) + "…" : shown)}</td>`
+          + `<td>${fromFile ? '<span class="badge blue">config.json</span>' : '<span class="badge gray">default</span>'}</td></tr>`;
+  }
+  $("#config-table").innerHTML = html;
+  $("#config-summary").textContent =
+    `effective config.json (secrets redacted) — ${keys.length} keys` +
+    (cfg._parse_error ? " — ⚠ config.json is not valid JSON!" : "");
+}
+
+async function loadSessions() {
+  const out = await api("/api/sessions");
+  const rows = out.sessions || [];
+  if (!rows.length || rows[0].error) {
+    $("#sessions").innerHTML = `<div class="empty">${rows[0] ? esc(rows[0].error) : "no sessions yet"}</div>`;
+    return;
+  }
+  let html = "<table><tr><th>thread</th><th>mode</th><th>status</th><th>updated</th></tr>";
+  for (const s of rows.slice(0, 50)) {
+    let mode;
+    if (s.terminal) mode = s.terminal_bare
+      ? '<span class="badge red">terminal (bare)</span>'
+      : '<span class="badge amber">terminal</span>';
+    else mode = '<span class="badge blue">agent</span>';
+    const status = s.status
+      ? `<span class="badge ${s.status === "error" ? "red" : "gray"}">${esc(s.status)}</span>`
+      : '<span class="muted">—</span>';
+    const title = esc(s.title || "").slice(0, 60);
+    html += `<tr><td class="mono" title="${esc(s.thread)}">${esc(s.thread.slice(0, 12))}…`
+          + (title ? `<br><span class="muted" style="font-size:11px">${title}</span>` : "")
+          + `</td><td>${mode}</td><td>${status}</td><td class="muted">${relTime(s.updated)}</td></tr>`;
+  }
+  html += "</table>";
+  if (rows.length > 50) html += `<div class="muted" style="margin-top:6px">…and ${rows.length - 50} more</div>`;
+  $("#sessions").innerHTML = html;
+}
+
+async function loadApprovals() {
+  const out = await api("/api/approvals");
+  const rows = out.approvals || [];
+  if (!rows.length) {
+    $("#approvals").innerHTML = '<div class="empty">none pending ✓</div>';
+    return;
+  }
+  let html = "";
+  for (const a of rows) {
+    html += `<div class="approval-item">`
+          + `<div><span class="badge red">${esc(a.tool_name)}</span> `
+          + `<span class="mono muted">${esc(a.request_id)}</span> `
+          + `<span class="muted">waiting ${ago(a.age_seconds)}</span></div>`
+          + (a.title ? `<div class="muted" style="font-size:12px">${esc(a.title)}</div>` : "")
+          + (a.command ? `<div class="mono" style="font-size:12px; margin-top:2px">${esc(a.command.slice(0, 160))}${a.command.length > 160 ? "…" : ""}</div>` : "")
+          + `</div>`;
+  }
+  $("#approvals").innerHTML = html;
+}
+
+async function loadLogs() {
+  const lines = $("#log-lines").value;
+  const out = await api("/api/logs?lines=" + lines);
+  const el = $("#logs");
+  el.textContent = out.lines && out.lines.length
+    ? out.lines.join("\n")
+    : (out.path ? "(log file is empty)" : "(no log file found)");
+  el.scrollTop = el.scrollHeight;
+}
+
+async function refreshAll() {
+  const jobs = [
+    loadStatus().catch((e) => toast("status: " + e.message, true)),
+    api("/api/config").then(renderConfig).catch((e) => toast("config: " + e.message, true)),
+    loadSessions().catch((e) => toast("sessions: " + e.message, true)),
+    loadApprovals().catch((e) => toast("approvals: " + e.message, true)),
+    loadLogs().catch((e) => toast("logs: " + e.message, true)),
+  ];
+  await Promise.all(jobs);
+}
+
+/* ------------------------------------------------------------------ */
+
+$("#refresh").addEventListener("click", refreshAll);
+$("#log-refresh").addEventListener("click", () => loadLogs().catch((e) => toast(e.message, true)));
+$("#log-lines").addEventListener("change", () => loadLogs().catch((e) => toast(e.message, true)));
+$("#auto").addEventListener("change", (ev) => {
+  clearInterval(timer);
+  if (ev.target.checked) timer = setInterval(refreshAll, 5000);
+});
+
+// flag controls → POST on change
+$("#agent_enabled").addEventListener("change", (e) => postFlags({agent_enabled: e.target.checked}));
+$("#terminal_enabled").addEventListener("change", (e) => postFlags({terminal_enabled: e.target.checked}));
+$("#agent_approval_mode").addEventListener("change", (e) => postFlags({agent_approval_mode: e.target.value}));
+$("#terminal_approval_mode").addEventListener("change", (e) => postFlags({terminal_approval_mode: e.target.value}));
+for (const id of ["terminal_approval_timeout", "poll_seconds"]) {
+  $("#" + id).addEventListener("change", (e) => {
+    const n = parseInt(e.target.value, 10);
+    if (Number.isFinite(n)) postFlags({[id]: n});
+    else refreshAll();
+  });
+}
+
+refreshAll();
+</script>
+</body>
+</html>

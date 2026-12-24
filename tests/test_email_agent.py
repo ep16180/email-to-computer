@@ -3852,5 +3852,48 @@ dispatch.COMMAND_TOKEN = orig_tok_s
 dispatch.TERMINAL_APPROVAL_MODE = orig_term_mode_s
 tui_mod.MODE_LABEL = orig_label_s
 
+# --- Admin panel (admin/): secret redaction ------------------------------
+# Loaded straight from file (admin/ is not a package). Skipped cleanly if the
+# draft panel is absent, so the suite never breaks on its own.
+import importlib.util as _ilu
+_panel_path = Path(__file__).resolve().parents[1] / "admin" / "panel.py"
+if _panel_path.exists():
+    _spec = _ilu.spec_from_file_location("admin_panel", _panel_path)
+    admin_panel = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(admin_panel)
+
+    check("redact_secret: None stays None",
+          admin_panel.redact_secret(None) is None)
+    check("redact_secret: empty stays empty",
+          admin_panel.redact_secret("") == "")
+    _secret = "sup3rs3cret-token"
+    _red = admin_panel.redact_secret(_secret)
+    check("redact_secret: hides the secret value",
+          _secret not in _red and "•" in _red, _red)
+    check("redact_secret: shows a length hint",
+          f"({len(_secret)} chars)" in _red, _red)
+
+    with tempfile.TemporaryDirectory() as tdPanel:
+        pdir = Path(tdPanel)
+        (pdir / "config.json").write_text(json.dumps({
+            "command_token": _secret, "agent": "opencode"}))
+        _view = admin_panel.config_view(pdir)
+        check("config_view: token reported set",
+              _view["command_token_set"] is True)
+        check("config_view: token value redacted, never raw",
+              _view["command_token"] is not None
+              and _secret not in str(_view["command_token"])
+              and _secret not in json.dumps(_view),
+              str(_view.get("command_token")))
+        check("config_view: non-secret config still readable",
+              _view["agent"] == "opencode")
+        (pdir / "config.json").write_text(json.dumps({"agent": "qwen"}))
+        _view2 = admin_panel.config_view(pdir)
+        check("config_view: no token -> not set, None value",
+              _view2["command_token_set"] is False
+              and _view2["command_token"] is None)
+else:
+    print("  (admin/panel.py absent — skipping panel redaction tests)")
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
