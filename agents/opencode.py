@@ -214,6 +214,8 @@ def delete_session(session_id):
 
 
 def build_args(session_id, attachments=(), title=None, agent=None, model=None):
+    if str(session_id).startswith("-"):
+        raise ValueError(f"invalid session id: {session_id!r}")
     if agent and str(agent).startswith("-"):
         raise ValueError(f"invalid agent override: {agent!r}")
     effective_model = model or CFG.get("opencode_model")
@@ -279,7 +281,7 @@ def _consume_stream(proc, on_event=None, stop_event=None):
     error_text = []
     stopped = False
     try:
-        for line in proc.stdout:
+        for line in procutil.iter_stdout_lines(proc):
             if stop_event is not None and stop_event.is_set():
                 log.info("stop requested; terminating opencode")
                 stopped = True
@@ -361,13 +363,21 @@ def _emit(on_event, kind, payload):
         log.exception("progress callback failed")
 
 
+def _prompt_arg(prompt):
+    """A prompt starting with '-' would be parsed as a CLI flag (e.g. '-c'
+    would continue the last session); a leading space keeps it a positional
+    message, which is harmless for the model."""
+    prompt = str(prompt)
+    return " " + prompt if prompt.startswith("-") else prompt
+
+
 def _run_opencode(prompt, session_id, resume, attachments=(), on_event=None,
                   title=None, stop_event=None, session_out=None, agent=None,
                   model=None):
     if session_out is not None:
         session_out["session_id"] = session_id  # refreshed on every retry
     args = build_args(session_id, attachments, title=title, agent=agent,
-                      model=model) + [prompt]
+                      model=model) + [_prompt_arg(prompt)]
     proc = subprocess.Popen(
         args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, cwd=AGENT_CWD,

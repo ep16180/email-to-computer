@@ -10,9 +10,9 @@ Keyed by Gmail message id. Atomic writes, same pattern as sessions.py.
 Stored replies can hold agent output — written 0600.
 """
 import json
-import os
 
 from .config import PENDING_FILE
+from .fsutil import write_private
 
 
 def load_pending():
@@ -23,11 +23,7 @@ def load_pending():
 
 def save_pending(pending):
     tmp = PENDING_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(pending, indent=2))
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
+    write_private(tmp, json.dumps(pending, indent=2))
     tmp.replace(PENDING_FILE)
 
 

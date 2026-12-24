@@ -25,6 +25,7 @@ from pathlib import Path
 from core import gmail, parse
 from core.config import (ALLOWED_SENDERS, COMMAND_TOKEN, PROCESSED_LABEL,
                          STATUS_LABELS, UI_LABELS)
+from core.fsutil import write_private
 
 log = logging.getLogger("email-agent")
 
@@ -97,22 +98,33 @@ class ApprovalsManager:
 
     def _handle_new_requests(self):
         for req_path in sorted(self.dir.glob("*.json")):
+            if self._stop.is_set():
+                return  # no new request emails once stopped (timeout race)
             rid = req_path.stem
             if rid in self._emailed:
                 continue
-            self._emailed.add(rid)
             try:
                 request = json.loads(req_path.read_text())
             except (OSError, json.JSONDecodeError):
-                continue
+                continue  # partial/stray file: retry on a later pass
             if not isinstance(request, dict) or "tool_name" not in request:
                 continue  # not a gate request (stray file in the dir)
+            self._emailed.add(rid)  # only after a successful parse
             self._counter += 1
             lead = request.get("title") or "The agent wants to run:"
+            if request.get("tool_name") == "terminal":
+                # the full command must be visible before a YES: a silent
+                # prefix truncation could approve unseen command text
+                command = str((request.get("tool_input") or {}).get("command") or "")
+                if len(command) > 8000:
+                    command = command[:8000] + "\n...[command truncated]"
+                detail = f"terminal command:\n{command}"
+            else:
+                detail = (f"{request.get('tool_name', '?')}: "
+                          f"{parse.summarize_tool_input(request.get('tool_input'), 400)}")
             body = (
                 f"[approval {self._counter}] {lead}\n\n"
-                f"{request.get('tool_name', '?')}: "
-                f"{parse.summarize_tool_input(request.get('tool_input'), 400)}\n\n"
+                f"{detail}\n\n"
                 f"Reply YES to allow, NO to block.\n"
                 f"No reply within {int(self.timeout // 60) or 1} minute(s) "
                 f"→ blocked for safety."
@@ -122,7 +134,8 @@ class ApprovalsManager:
                                  self.thread_id, self.in_reply_to, self.references)
                 log.info("approval request emailed (%s: %s)",
                          request.get("tool_name"), rid)
-                self._set_waiting(True)
+                if not self._stop.is_set():
+                    self._set_waiting(True)
             except Exception:
                 log.exception("failed to email approval request %s", rid)
                 self._emailed.discard(rid)
@@ -156,11 +169,15 @@ class ApprovalsManager:
             if sender not in ALLOWED_SENDERS:
                 continue  # our own updates, or non-allowlisted noise
             text = parse.strip_quoted(parse.extract_body(msg)).strip()
+            subject = " ".join(str(msg.get("Subject") or "").split())
             # shared-secret gate: a decision only counts when the email also
             # carries the configured command token (From: is spoofable)
-            if not parse.message_has_token(text, msg.get("Subject", ""),
-                                           COMMAND_TOKEN):
+            if not parse.message_has_token(text, subject, COMMAND_TOKEN):
                 continue
+            if COMMAND_TOKEN:
+                # the secret authenticates the sender only: strip it so the
+                # decision word is order-independent ("YES tok" / "tok YES")
+                text = text.replace(COMMAND_TOKEN, "").strip()
             word = text.split()[0].lower().strip(".,!:") if text else ""
             # a "/"-prefixed word is a command: /yes /no /stop still count as
             # decisions, but /status etc. fall through to the main loop
@@ -176,11 +193,7 @@ class ApprovalsManager:
             if rid is None:
                 log.warning("approval reply %r but no pending request", word)
                 continue
-            (self.dir / f"{rid}.decision").write_text(decision)
-            try:
-                os.chmod(self.dir / f"{rid}.decision", 0o600)
-            except OSError:
-                pass
+            write_private(self.dir / f"{rid}.decision", decision)
             gmail.mark_message(self.svc, msg_id, self.labels[PROCESSED_LABEL])
             if self._oldest_pending() is None:
                 # keep the badge while other gates are still open

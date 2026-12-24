@@ -3115,12 +3115,22 @@ with tempfile.TemporaryDirectory() as tdT:
     orphan = subprocess.run(["pgrep", "-f", "sleep 25"],
                             capture_output=True, text=True).stdout.strip()
     check("run_command orphans killed", orphan == "", repr(orphan[:120]))
-    text, trunc = terminal_mod.cap_output("x" * 5000, limit=1000)
-    check("cap_output head+tail",
-          trunc and len(text) < 5000 and text.startswith("x")
-          and text.endswith("x") and "truncated" in text, str(len(text)))
-    text, trunc = terminal_mod.cap_output("short", limit=1000)
-    check("cap_output keeps small text", not trunc and text == "short", repr(text))
+    # background child outliving the shell must not escape the timeout or
+    # leak a reader thread (regression: shell exit + open pipe)
+    before_threads = threading.active_count()
+    t0 = time.time()
+    out, code, to, st, tr = terminal_mod.run_command("sleep 30 &", cwd=".",
+                                                     timeout=1)
+    check("run_command background child killed at timeout",
+          to and time.time() - t0 < 5, f"to={to} {time.time() - t0:.1f}s")
+    time.sleep(0.5)
+    orphan = subprocess.run(["pgrep", "-f", "sleep 30"],
+                            capture_output=True, text=True).stdout.strip()
+    check("run_command background child orphan killed", orphan == "",
+          repr(orphan[:120]))
+    check("run_command reader thread cleaned up",
+          threading.active_count() <= before_threads,
+          f"{before_threads} -> {threading.active_count()}")
 
 # dispatch-level: send capture + hermetic stores (same pattern as command tests)
 term_sends = []
@@ -3445,6 +3455,12 @@ with tempfile.TemporaryDirectory() as tdL:
         cfg = core_config.load_config()
         check("agent_approval_mode strict read",
               cfg["agent_approval_mode"] == "strict")
+        core_config.CONFIG_FILE.write_text(json.dumps({
+            "approval_mode": "confirm", "agent_approval_mode": "strict"}))
+        cfg = core_config.load_config()
+        check("agent_approval_mode wins over legacy alias",
+              cfg["agent_approval_mode"] == "strict",
+              str(cfg.get("agent_approval_mode")))
     finally:
         core_config.CONFIG_FILE = orig_cfg_file
 # terminal decision wait: allow / deny / timeout (fail-closed)
@@ -3467,6 +3483,14 @@ for kw in ({"agent": "-x"}, {"model": "-m"}):
         check(f"build_args rejects dash {list(kw)[0]}", False)
     except ValueError:
         check(f"build_args rejects dash {list(kw)[0]}", True)
+try:
+    opencode.build_args("-x")
+    check("build_args rejects dash session id", False)
+except ValueError:
+    check("build_args rejects dash session id", True)
+check("prompt arg keeps leading-dash prompt positional",
+      opencode._prompt_arg("-c") == " -c"
+      and opencode._prompt_arg("hello") == "hello")
 # state files written 0600 (they hold email/agent content)
 with tempfile.TemporaryDirectory() as tdP:
     orig_sfP, orig_pfP = core_sessions.SESSIONS_FILE, core_pending.PENDING_FILE
@@ -3500,6 +3524,11 @@ with tempfile.TemporaryDirectory() as tdS:
     orig_pfS, orig_sfS = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
     core_pending.PENDING_FILE = Path(tdS) / "pending.json"
     core_sessions.SESSIONS_FILE = Path(tdS) / "sessions.json"
+    orig_ap_dir_s = dispatch.APPROVALS_DIR
+    dispatch.APPROVALS_DIR = Path(tdS) / "approvals"  # hermetic gate files
+    orig_cwd_s = terminal_mod.AGENT_CWD
+    terminal_mod.AGENT_CWD = Path(tdS) / "cwd"  # dev machine has no workspace
+    terminal_mod.AGENT_CWD.mkdir()
     seqS = [0]
     def run_sec_cmd(body, thread, ts, backend=None, subject="sectest"):
         sec_sends.clear()
@@ -3512,26 +3541,44 @@ with tempfile.TemporaryDirectory() as tdS:
                                 backend or TermBackend)
         return list(sec_sends), svcS
     try:
-        # command_token: messages without the secret are ignored entirely
+        # command_token: messages without the secret get a notice, no agent run
         dispatch.COMMAND_TOKEN = "sekret-token"
         tsK = {}
         TermBackend.RAN = []
         r, svcK = run_sec_cmd("do a task", "t-K", tsK)
         check("token required: no agent run", TermBackend.RAN == [],
               str(TermBackend.RAN))
-        check("token required: processed, no reply",
-              svcK.u.msgs.labeled == [("m-sec1", "P")] and r == [],
+        check("token required: notice explains + processed",
+              any("command_token" in b for _, b in r)
+              and svcK.u.msgs.labeled == [("m-sec1", "P")],
               f"{svcK.u.msgs.labeled} {r}")
         r, svcK = run_sec_cmd("do a task\nsekret-token", "t-K", tsK)
         check("token in body accepted",
               TermBackend.RAN and "do a task" in TermBackend.RAN[-1]["prompt"]
               and any("TERM AGENT ANSWER" in b for _, b in r), str(r)[:200])
+        check("token stripped from agent prompt",
+              TermBackend.RAN and "sekret-token" not in TermBackend.RAN[-1]["prompt"],
+              str(TermBackend.RAN[-1:]))
         TermBackend.RAN = []
         r, svcK = run_sec_cmd("do a task", "t-K", tsK,
                               subject="task sekret-token")
         check("token in subject accepted",
               TermBackend.RAN and "do a task" in TermBackend.RAN[-1]["prompt"],
               str(TermBackend.RAN))
+        check("token stripped from reply subject",
+              r and r[0][0] == "task" and "sekret-token" not in r[0][0],
+              str(r)[:200])
+        # terminal commands have the token stripped too
+        tsT2 = {}
+        run_sec_cmd("/terminal", "t-T2", tsT2, subject="enter sekret-token")
+        markerT = Path(tdS) / "tokcmd"
+        r, svcT2 = run_sec_cmd(f"touch {markerT} # sekret-token", "t-T2", tsT2,
+                               subject="cmd sekret-token")
+        check("terminal command executed with token stripped",
+              markerT.exists()
+              and all("sekret-token" not in b for _, b in r),
+              f"exists={markerT.exists()} sends={len(r)} "
+              f"token_in={[('sekret-token' in b) for _, b in r]}")
         dispatch.COMMAND_TOKEN = orig_tok_s
         # unhandled processing error -> FAILED label (never re-run forever)
         orig_deliver = dispatch._deliver_reply
@@ -3542,7 +3589,7 @@ with tempfile.TemporaryDirectory() as tdS:
             TermBackend.RAN = []
             r, svcE = run_sec_cmd("hello", "t-E", {})
             check("unhandled error -> FAILED label",
-                  svcE.u.msgs.labeled == [("m-sec4", "F")],
+                  svcE.u.msgs.labeled == [(f"m-sec{seqS[0]}", "F")],
                   str(svcE.u.msgs.labeled))
             check("unhandled error -> agent ran exactly once",
                   len(TermBackend.RAN) == 1, str(TermBackend.RAN))
@@ -3566,9 +3613,81 @@ with tempfile.TemporaryDirectory() as tdS:
                   not marker.exists(), str(marker))
             check("terminal strict: blocked notice replied",
                   any("NOT executed" in b for _, b in r), str(r)[:250])
+            check("terminal strict: blocked message marked processed",
+                  any(l[1] == "P" for l in svcX.u.msgs.labeled),
+                  str(svcX.u.msgs.labeled))
+            # stale gate files from a crash are cleaned, never re-emailed
+            apdir = dispatch.APPROVALS_DIR
+            apdir.mkdir(parents=True, exist_ok=True)
+            stale = apdir / "stale123.json"
+            stale.write_text(json.dumps({
+                "request_id": "stale123", "tool_name": "terminal",
+                "tool_input": {"command": "echo STALE-MARKER"},
+                "title": "stale"}))
+            r, svcX = run_sec_cmd("echo hi", "t-X", tsX)
+            check("stale approval files cleaned before new request",
+                  not stale.exists()
+                  and not any("STALE-MARKER" in b for _, b in r),
+                  str(r)[:250])
         finally:
             dispatch.TERMINAL_APPROVAL_MODE = orig_term_mode_x
             dispatch.TERMINAL_APPROVAL_TIMEOUT = orig_term_to_x
+        # terminal strict allow/deny end-to-end via fake decision replies
+        tsA, tsN = {}, {}
+        run_sec_cmd("/terminal", "t-A", tsA)
+        run_sec_cmd("/terminal", "t-N", tsN)
+        orig_tok_y = dispatch.COMMAND_TOKEN
+        orig_ap_tok_y = agent_approvals.COMMAND_TOKEN
+        dispatch.COMMAND_TOKEN = "tok123"
+        agent_approvals.COMMAND_TOKEN = "tok123"
+        orig_term_mode_y = dispatch.TERMINAL_APPROVAL_MODE
+        orig_term_to_y = dispatch.TERMINAL_APPROVAL_TIMEOUT
+        dispatch.TERMINAL_APPROVAL_MODE = "strict"
+        dispatch.TERMINAL_APPROVAL_TIMEOUT = 15
+        def run_decision_cmd(word, thread, ts, command):
+            sec_sends.clear()
+            mid = f"m-dec-{thread}"
+            svcD = FakeSvcCmd()
+            # the command email carries the token in its subject
+            svcD.u.msgs.raws[mid] = cmd_msg_raw(command, subject="cmd tok123")
+            svcD.u.msgs.threads[mid] = thread
+            # the decision reply arrives only after the approval email is sent
+            svcD.u.msgs.raws["dec1"] = cmd_msg_raw(word)
+            svcD.u.msgs.threads["dec1"] = thread
+            class DecisionThreads:
+                def get(self, userId, id, format):
+                    asked = any("approval" in b.lower() for _, b in sec_sends)
+                    msgs = [{"id": "dec1"}] if asked else []
+                    return FakeOp({"messages": msgs})
+            svcD.u.threads = lambda: DecisionThreads()
+            dispatch.handle_message(svcD, {"id": mid}, LABELS, ts, TermBackend)
+            return list(sec_sends), svcD
+        try:
+            markerA = Path(tdS) / "allowed"
+            long_cmd = f"touch {markerA} # " + "y" * 500
+            r, svcA = run_decision_cmd("YES tok123", "t-A", tsA, long_cmd)
+            check("terminal strict allow: command executed", markerA.exists(),
+                  str(markerA))
+            check("terminal strict allow: full command in approval email",
+                  any("The terminal command wants to run" in b
+                      and ("y" * 500) in b for _, b in r), str(r)[:300])
+            check("terminal strict allow: decision + command processed",
+                  any(l == ("dec1", "P") for l in svcA.u.msgs.labeled)
+                  and any(l[1] == "P" for l in svcA.u.msgs.labeled),
+                  str(svcA.u.msgs.labeled))
+            markerN = Path(tdS) / "denied"
+            # token BEFORE the word: ordering must not matter
+            r, svcN = run_decision_cmd("tok123 NO", "t-N", tsN,
+                                       f"touch {markerN}")
+            check("terminal strict deny: command not executed",
+                  not markerN.exists(), str(markerN))
+            check("terminal strict deny: NOT executed notice",
+                  any("NOT executed" in b for _, b in r), str(r)[:250])
+        finally:
+            dispatch.TERMINAL_APPROVAL_MODE = orig_term_mode_y
+            dispatch.TERMINAL_APPROVAL_TIMEOUT = orig_term_to_y
+            dispatch.COMMAND_TOKEN = orig_tok_y
+            agent_approvals.COMMAND_TOKEN = orig_ap_tok_y
         # enter/exit banners carry the NEW mode in their footer badge
         tsB = {}
         r, _ = run_sec_cmd("/terminal", "t-B", tsB)
@@ -3600,6 +3719,18 @@ with tempfile.TemporaryDirectory() as tdS:
             check("terminal disabled: enter refused",
                   any("terminal_enabled: false" in b for _, b in r)
                   and "t-D" not in tsD, str(r)[:200])
+            r, svcD = run_sec_cmd("/terminal status", "t-D", tsD)
+            check("terminal disabled: status reports disabled",
+                  any("terminal_enabled: false" in b for _, b in r),
+                  str(r)[:200])
+            TermBackend.SESSIONS = [{"id": "ses_term_res", "title": "T",
+                                     "updated": 0, "directory": "/d"}]
+            TermBackend.RAN = []
+            r, svcD = run_sec_cmd("/resume ses_term_res -s", "t-D", tsD)
+            check("agent disabled: implicit resume request not run",
+                  TermBackend.RAN == []
+                  and any("agent_enabled: false" in b for _, b in r),
+                  str(r)[:200])
             tsE = {"t-E2": core_sessions.new_entry("ses_x", "x")}
             tsE["t-E2"]["terminal"] = True
             marker2 = Path(tdS) / "pwned2"
@@ -3614,6 +3745,8 @@ with tempfile.TemporaryDirectory() as tdS:
             cmd_mod.TERMINAL_ENABLED = orig_cmd_en
     finally:
         core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfS, orig_sfS
+        dispatch.APPROVALS_DIR = orig_ap_dir_s
+        terminal_mod.AGENT_CWD = orig_cwd_s
 core_gmail.send_reply = orig_send_sec
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog_s, orig_ap_s
 dispatch.COMMAND_TOKEN = orig_tok_s

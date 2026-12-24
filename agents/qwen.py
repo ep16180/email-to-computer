@@ -121,7 +121,7 @@ def _consume_stream(proc, prompt, on_event=None):
     result_text = None
     tool_names = {}  # tool_use id -> name, for matching tool_result blocks
     try:
-        for line in proc.stdout:
+        for line in procutil.iter_stdout_lines(proc):
             line = line.strip()
             if not line:
                 continue
@@ -244,7 +244,10 @@ def run_qwen(prompt, session_id, resume, attachments=(), on_event=None):
         stdout, stderr = proc.communicate(input=prompt, timeout=QWEN_TIMEOUT)
     except subprocess.TimeoutExpired:
         procutil.kill_group(proc)   # shell + everything it spawned
-        proc.communicate()
+        try:
+            proc.wait(timeout=5)    # reap the CLI; never block on the pipes
+        except Exception:
+            pass
         raise subprocess.TimeoutExpired(args, QWEN_TIMEOUT)
     if proc.returncode != 0 and resume:
         log.warning("qwen --resume failed (rc=%s), starting fresh session", proc.returncode)

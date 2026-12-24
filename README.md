@@ -113,7 +113,7 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `from_address` | `null` | Optional explicit `From:` header. Leave `null` and Gmail uses the authenticated mailbox. |
 | `poll_seconds` | `10` | Poll interval. Even 5s is negligible against Gmail API quota (see below). |
 | `agent` | `"qwen"` | `"qwen"` \| `"opencode"` — which CLI backend runs the agent. See [Agent backends](#agent-backends). |
-| `agent_enabled` | `true` | `false` disables agent execution entirely — normal messages get a notice instead of an agent run (reply commands still work locally). |
+| `agent_enabled` | `true` | `false` disables AI agent execution — normal messages get a notice instead of an agent run (reply commands still work locally; terminal shell commands are governed separately by `terminal_enabled`). |
 | `terminal_enabled` | `true` | `false` disables terminal mode entirely — `/terminal enter` is refused and terminal commands never run, even for threads already in terminal mode. |
 | `agent_cwd` | `~/email-agent-workspace` | Working directory for agent runs. |
 | `permission_mode` | `bypass_permissions` | qwen permission mode for headless runs. See [Security](#security). |
@@ -142,7 +142,7 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `auto_update` | `false` | Apply updates in place between poll passes (see [Versioning & updates](#versioning--updates)). |
 | `signature_suffix` | `[]` | Trailing sign-off lines (e.g. `["Sincerely,", "Your Name"]`) stripped from the request when a `/command` line chains it — case-insensitive, `*emphasis*` ignored. Regular messages are untouched. Keep personal suffixes in `config.json` (gitignored). |
 | `agent_approval_mode` | `"off"` | `"off"` \| `"confirm"` \| `"strict"` — gate `approval_tools` on an email reply (qwen backend only; `"confirm"` = `"strict"`). Legacy key `approval_mode` still works as an alias. |
-| `terminal_approval_mode` | `"off"` | `"off"` \| `"strict"` — every `/terminal` command needs an email YES before it runs (any backend; fail-closed on timeout). |
+| `terminal_approval_mode` | `"off"` | `"off"` \| `"strict"` — every `/terminal` command needs an email YES before it runs (any backend; fail-closed on timeout). `"confirm"` is accepted as an alias of `"strict"`. |
 | `terminal_approval_timeout` | `600` | Seconds a terminal command waits for an approval reply before it is blocked. |
 | `approval_tools` | `["Bash", "Write", "Edit"]` | Tool names gated when `agent_approval_mode` is `"confirm"`/`"strict"`. |
 | `approval_timeout` | `600` | Seconds a gated tool call waits for a YES/NO reply before being blocked. Must be lower than `qwen_timeout`. |
@@ -304,8 +304,9 @@ flavors:
   and friends work like in a real terminal.
 
 `/terminal status` reports the current mode; `/terminal exit` returns to agent-assisted
-mode. Chaining works as usual: `/terminal enter` + a command in one email enters *and*
-runs it. Every reply states the mode in its footer (`[agent mode]`, `[terminal mode]`,
+mode. Chaining works as usual: `/terminal enter` + a command in one email enters *and* runs it —
+under `terminal_approval_mode: "strict"` the command first waits for your YES, and with
+`terminal_enabled: false` entering is refused. Every reply states the mode in its footer (`[agent mode]`, `[terminal mode]`,
 `[terminal mode (bare)]`), and `/status` shows it too.
 
 Details: each message gets a **fresh** `/bin/bash` shell in the agent workspace
@@ -429,8 +430,11 @@ On Linux headless servers, user services survive logout if lingering is enabled:
 - **Optional shared secret against From-spoofing.** The allowlist trusts the `From:`
   header, which Gmail returns verbatim (and the poll query's `in:anywhere` includes
   Spam). Set `command_token` in `config.json` and every email must contain that secret
-  in its subject or body — messages without it are ignored (commands, agent prompts,
-  terminal commands, and approval decisions alike).
+  in its subject or body — messages without it are ignored after a notice explaining
+  what is missing (commands, agent prompts, terminal commands, and approval decisions
+  alike). The token is removed from the message before it reaches the agent, terminal
+  commands, or logs; put it in the **subject** for HTML-only emails (which have no
+  readable body).
 - **Write isolation is a deliberate choice.** With qwen's default `bypass_permissions` — or
   opencode's default `opencode_auto_approve: true` (`--auto`) — the agent can do anything
   your user account can; `agent_cwd` is a convention, **not a sandbox** (the daemon logs a

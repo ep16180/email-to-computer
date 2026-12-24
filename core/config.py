@@ -76,7 +76,8 @@ DEFAULTS = {
                                    # alias of "strict")
     "approval_mode": "off",      # DEPRECATED legacy alias of agent_approval_mode
     "terminal_approval_mode": "off",  # off | strict — every /terminal command needs an
-                                      # email YES before it runs (fail-closed on timeout)
+                                      # email YES before it runs (fail-closed on
+                                      # timeout; "confirm" is an alias of "strict")
     "terminal_approval_timeout": 600,  # seconds a terminal command waits for approval
     "approval_tools": ["Bash", "Write", "Edit"],
     "approval_timeout": 600,     # seconds a tool call waits for an approval reply
@@ -98,8 +99,11 @@ def load_config():
             else:
                 print(f"warning: ignoring unknown config key {key!r}", file=sys.stderr)
         # legacy alias: approval_mode -> agent_approval_mode
-        if "agent_approval_mode" not in user_cfg and "approval_mode" in user_cfg:
-            cfg["agent_approval_mode"] = user_cfg["approval_mode"]
+        if "approval_mode" in user_cfg:
+            if "agent_approval_mode" not in user_cfg:
+                cfg["agent_approval_mode"] = user_cfg["approval_mode"]
+            print("warning: 'approval_mode' is deprecated; use "
+                  "'agent_approval_mode'", file=sys.stderr)
     else:
         print("warning: no config.json found; using defaults "
               "(allowed_senders is empty — the agent will refuse to run)", file=sys.stderr)
@@ -136,7 +140,12 @@ PROGRESS_UPDATES = str(CFG["progress_updates"]).lower()
 AGENT_APPROVAL_MODE = str(CFG["agent_approval_mode"]).lower()
 APPROVAL_MODE = AGENT_APPROVAL_MODE  # deprecated alias (legacy config name)
 TERMINAL_APPROVAL_MODE = str(CFG["terminal_approval_mode"]).lower()
-TERMINAL_APPROVAL_TIMEOUT = int(CFG.get("terminal_approval_timeout") or 600)
+_terminal_approval_timeout = CFG.get("terminal_approval_timeout")
+TERMINAL_APPROVAL_TIMEOUT = (int(_terminal_approval_timeout)
+                             if _terminal_approval_timeout is not None else 600)
+if TERMINAL_APPROVAL_TIMEOUT <= 0:
+    raise SystemExit("config.json: terminal_approval_timeout must be a "
+                     "positive number of seconds")
 APPROVAL_TOOLS = [str(t) for t in CFG["approval_tools"]]
 APPROVAL_TIMEOUT = int(CFG["approval_timeout"])
 OPENCODE_TIMEOUT = int(CFG["opencode_timeout"] or CFG["qwen_timeout"])

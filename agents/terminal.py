@@ -12,9 +12,10 @@ as the opencode backend's --auto mode.
 Output capture is BOUNDED IN MEMORY: only the first HEAD and last TAIL bytes
 are kept, so a chatty command (`yes`, `cat /dev/zero`) cannot exhaust RAM —
 the reply keeps head+tail with a truncation note. A timeout or /stop kills
-the whole process group. Limitation: a command can detach children with
-setsid; those escape the process-group kill (no cgroups on macOS) — the
-timeout still bounds how long they can run.
+the whole process group — including background children that outlive the
+shell and hold the output pipe open. Limitation: a command can detach
+children with setsid; those escape the process-group kill (no cgroups on
+macOS) — the timeout still bounds how long they can run.
 """
 import logging
 import os
@@ -53,28 +54,16 @@ def terminal_env():
     return env
 
 
-def cap_output(text, limit=MAX_OUTPUT):
-    """(text, truncated): head+tail excerpt when the output exceeds `limit`."""
-    text = str(text or "")
-    if len(text) <= limit:
-        return text, False
-    head = (limit * 2) // 3
-    tail = limit - head
-    omitted = len(text) - limit
-    marker = (f"\n... [{omitted:,} characters truncated: head {head:,} "
-              f"+ tail {tail:,} kept] ...\n")
-    return text[:head] + marker + text[-tail:], True
-
-
 def run_command(command, cwd=None, timeout=None, stop_event=None):
     """Run `command` in a fresh shell. Returns
     (output, exit_code, timed_out, stopped, truncated).
 
     stdout+stderr are merged into `output` (decoded utf-8/replace, so binary
     output cannot crash the capture). Memory stays bounded: only the first
-    _HEAD and last _TAIL bytes are retained while the command runs. A timeout
-    or a set stop_event kills the whole process group; buffered output is
-    still collected.
+    _HEAD and last _TAIL bytes are retained while the command runs. The wait
+    covers the whole process group, not just the shell: background children
+    holding the output pipe open keep the wait alive until they exit or the
+    deadline hits — then the whole group is killed and the reply is bounded.
     """
     timeout = int(timeout or TIMEOUT)
     proc = subprocess.Popen(
@@ -83,6 +72,7 @@ def run_command(command, cwd=None, timeout=None, stop_event=None):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         start_new_session=True, env=terminal_env())
     buf = {"total": 0, "head": b"", "tail": b""}
+    buf_lock = threading.Lock()
 
     def reader():
         # bounded capture: first _HEAD bytes + last _TAIL bytes, nothing else
@@ -93,19 +83,22 @@ def run_command(command, cwd=None, timeout=None, stop_event=None):
                 break
             if not chunk:
                 break
-            buf["total"] += len(chunk)
-            if len(buf["head"]) < _HEAD:
-                take = min(len(chunk), _HEAD - len(buf["head"]))
-                buf["head"] += chunk[:take]
-                chunk = chunk[take:]
-            if chunk:
-                buf["tail"] = (buf["tail"] + chunk)[-_TAIL:]
+            with buf_lock:
+                buf["total"] += len(chunk)
+                if len(buf["head"]) < _HEAD:
+                    take = min(len(chunk), _HEAD - len(buf["head"]))
+                    buf["head"] += chunk[:take]
+                    chunk = chunk[take:]
+                if chunk:
+                    buf["tail"] = (buf["tail"] + chunk)[-_TAIL:]
 
     reader_thread = threading.Thread(target=reader, daemon=True)
     reader_thread.start()
     timed_out = stopped = False
     deadline = time.monotonic() + max(1, timeout)
-    while proc.poll() is None:
+    # wait for the whole group: the shell may exit while background children
+    # keep the output pipe open — that must not end the wait early
+    while reader_thread.is_alive() or proc.poll() is None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             timed_out = True
@@ -114,16 +107,22 @@ def run_command(command, cwd=None, timeout=None, stop_event=None):
             stopped = True
             break
         time.sleep(0.1)
-    if proc.poll() is None:
+    if proc.poll() is None or reader_thread.is_alive():
+        # deadline/stop hit with the group still alive (or children holding
+        # the pipe open after the shell exited): kill the whole group
         procutil.kill_group(proc)
-    reader_thread.join(timeout=10)
-    total = buf["total"]
-    head, tail = buf["head"], buf["tail"]
+    reader_thread.join(timeout=2)  # bounded: a setsid child may hold the pipe
+    if reader_thread.is_alive():
+        log.warning("terminal reader still blocked after group kill "
+                    "(detached child holds the pipe)")
+    with buf_lock:
+        total = buf["total"]
+        head, tail = buf["head"], buf["tail"]
     omitted = total - (len(head) + len(tail))
     if omitted <= 0:
         raw, truncated = head + tail, False
     else:
-        marker = (f"\n... [{omitted:,} characters truncated: head {len(head):,} "
+        marker = (f"\n... [{omitted:,} bytes truncated: head {len(head):,} "
                   f"+ tail {len(tail):,} kept] ...\n").encode()
         raw, truncated = head + marker + tail, True
     output = raw.decode("utf-8", "replace")

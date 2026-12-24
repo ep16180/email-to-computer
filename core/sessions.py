@@ -6,8 +6,9 @@ session_info() reads both formats so an existing sessions.json keeps working.
 State files can hold email subjects/replies — written 0600.
 """
 import json
-import os
 import time
+
+from .fsutil import write_private
 
 from .config import SESSIONS_FILE
 
@@ -20,11 +21,7 @@ def load_sessions():
 
 def save_sessions(sessions):
     tmp = SESSIONS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(sessions, indent=2))
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
+    write_private(tmp, json.dumps(sessions, indent=2))
     tmp.replace(SESSIONS_FILE)
 
 

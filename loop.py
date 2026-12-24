@@ -108,16 +108,17 @@ def main():
             os.chmod(log_path, 0o600)   # logs can hold email/agent content
         except OSError:
             pass
-    # the launchd-managed agent.log gets the same treatment
-    try:
-        os.chmod(config.ROOT / "agent.log", 0o600)
-    except OSError:
-        pass
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
         handlers=handlers,
     )
+    # the launchd-managed agent.log gets the same treatment (after handlers
+    # exist, so the file is guaranteed to have been created)
+    try:
+        os.chmod(config.ROOT / "agent.log", 0o600)
+    except OSError:
+        pass
     once = "--once" in sys.argv
     if not config.ALLOWED_SENDERS:
         raise SystemExit(
@@ -147,7 +148,15 @@ def main():
                     "read and write anything this user account can; agent_cwd (%s) is "
                     "a convention, not a sandbox — see README 'Security'",
                     config.AGENT_CWD)
-    if config.AGENT_APPROVAL_MODE in ("confirm", "strict"):
+    agent_gated = config.AGENT_APPROVAL_MODE in ("confirm", "strict")
+    terminal_gated = config.TERMINAL_APPROVAL_MODE in ("confirm", "strict")
+    if agent_gated or terminal_gated:
+        # stale gate files from a crash must never be re-emailed or answered:
+        # clean whenever EITHER approval mode is active, on any backend
+        for stale in list(config.APPROVALS_DIR.glob("*.json")) + list(
+                config.APPROVALS_DIR.glob("*.decision")):
+            stale.unlink(missing_ok=True)
+    if agent_gated:
         if not backend.supports_approvals:
             log.warning("agent_approval_mode=%s has no effect with the %s backend — "
                         "email approval gates only work with qwen (use qwen, or "
@@ -158,13 +167,10 @@ def main():
                 log.warning("approval_timeout (%ss) >= %s timeout (%ss): a waiting "
                             "approval can be killed mid-wait — raise the timeout",
                             config.APPROVAL_TIMEOUT, backend.name, backend.timeout)
-            for stale in list(config.APPROVALS_DIR.glob("*.json")) + list(
-                    config.APPROVALS_DIR.glob("*.decision")):
-                stale.unlink(missing_ok=True)
             log.info("agent_approval_mode=%s: gated tools %s, reply window %ss",
                      config.AGENT_APPROVAL_MODE, config.APPROVAL_TOOLS,
                      config.APPROVAL_TIMEOUT)
-    if config.TERMINAL_APPROVAL_MODE in ("confirm", "strict"):
+    if terminal_gated:
         log.info("terminal_approval_mode=%s: every terminal command needs an email "
                  "YES (reply window %ss, fail-closed on timeout)",
                  config.TERMINAL_APPROVAL_MODE, config.TERMINAL_APPROVAL_TIMEOUT)

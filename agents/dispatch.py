@@ -63,6 +63,7 @@ from core.config import (ALLOWED_SENDERS, AGENT_APPROVAL_MODE, AGENT_ENABLED,
                          PROGRESS_BATCH_EVENTS, PROGRESS_FLUSH_SECONDS,
                          SIGNATURE_SUFFIX, STATUS_LABELS, TERMINAL_APPROVAL_MODE,
                          TERMINAL_APPROVAL_TIMEOUT, TERMINAL_ENABLED)
+from core.fsutil import write_private
 
 log = logging.getLogger("email-agent")
 
@@ -163,20 +164,24 @@ def _request_terminal_approval(svc, labels, sender_addr, subject, thread_id,
     reply; returns 'allow', 'deny', or 'timeout' (fail-closed)."""
     manager = ApprovalsManager(svc, labels, sender_addr, subject, thread_id,
                                msg_id_header, references, APPROVALS_DIR, timeout,
-                               msg_id=msg_id)
+                               msg_id=msg_id, poll_interval=0.5)
+    APPROVALS_DIR.mkdir(parents=True, exist_ok=True)
+    # never re-email or answer stale requests from a previous run/crash
+    for stale in list(APPROVALS_DIR.glob("*.json")) + list(
+            APPROVALS_DIR.glob("*.decision")):
+        stale.unlink(missing_ok=True)
     manager.start()
     rid = uuid.uuid4().hex[:12]
     request_path = APPROVALS_DIR / f"{rid}.json"
     try:
-        request_path.write_text(json.dumps({
+        # atomic write: the manager must never read a partial JSON file
+        tmp = request_path.with_suffix(".tmp")
+        write_private(tmp, json.dumps({
             "request_id": rid, "session_id": "", "tool_name": "terminal",
             "tool_input": {"command": body},
             "title": "The terminal command wants to run:",
             "created_at": datetime.now(timezone.utc).isoformat()}))
-        try:
-            os.chmod(request_path, 0o600)
-        except OSError:
-            pass
+        tmp.replace(request_path)
         log.info("terminal approval requested (%s): %s", rid,
                  " ".join(body.split())[:200])
         return _wait_terminal_decision(APPROVALS_DIR, rid, timeout)
@@ -268,15 +273,32 @@ def _run_terminal(svc, labels, msg_id, sender_addr, subject, thread_id,
                    msg_id_header, references, plain, html_body, pending_store)
 
 
+class _RetryLater(Exception):
+    """Transient failure before any processing (e.g. the Gmail fetch): the
+    next poll pass should retry instead of labeling the message FAILED."""
+
+
 def handle_message(svc, ref, labels, thread_sessions, backend):
     """Top-level guard: an unexpected processing error must never leave the
     message unprocessed — that would re-run the agent/terminal command on
     every poll pass (duplicate side effects). Label it FAILED instead; an
-    operator clears the label to retry (same pattern as send failures)."""
+    operator clears the label to retry. Transient fetch errors, and errors
+    after a reply is already cached, keep the normal retry behavior."""
     try:
         _handle_message(svc, ref, labels, thread_sessions, backend)
+    except _RetryLater as exc:
+        log.warning("transient error handling message %s; retrying next "
+                    "pass: %s", ref.get("id"), exc)
+        return
     except Exception:
         log.exception("unhandled error processing message %s", ref.get("id"))
+        try:
+            if ref["id"] in pending.load_pending():
+                # a reply is already cached: the next pass retries the send
+                # from the pending store without re-running the agent
+                return
+        except Exception:
+            pass
         try:
             gmail.mark_message(svc, ref["id"], labels[FAILED_LABEL])
         except Exception:
@@ -314,8 +336,12 @@ def _handle_message(svc, ref, labels, thread_sessions, backend):
                         entry["attempts"], MAX_SEND_ATTEMPTS)
         return
 
-    full = svc.users().messages().get(userId="me", id=msg_id, format="raw").execute()
-    msg = message_from_bytes(base64.urlsafe_b64decode(full["raw"]))
+    try:
+        full = svc.users().messages().get(
+            userId="me", id=msg_id, format="raw").execute()
+        msg = message_from_bytes(base64.urlsafe_b64decode(full["raw"]))
+    except Exception as exc:
+        raise _RetryLater(str(exc))
 
     sender_addr = parseaddr(msg.get("From", ""))[1].lower()
     if sender_addr not in ALLOWED_SENDERS:
@@ -326,16 +352,31 @@ def _handle_message(svc, ref, labels, thread_sessions, backend):
     subject = " ".join(str(msg.get("Subject") or "(no subject)").split()) \
         or "(no subject)"
     body = parse.strip_quoted(parse.extract_body(msg))
+    msg_id_header = msg.get("Message-ID", "")
+    references = msg.get("References", "")
+    thread_id = full["threadId"]
     # shared-secret gate (config: command_token): the From: header is
     # spoofable, so when a token is configured every email must carry it
     if not parse.message_has_token(body, subject, COMMAND_TOKEN):
         log.warning("message %s from %s lacks the configured command token; "
                     "ignored", msg_id, sender_addr)
+        # tell the sender what is missing instead of silently consuming it
+        try:
+            gmail.send_reply(
+                svc, sender_addr, subject,
+                "email-agent: this message was ignored because it does not "
+                "contain the configured command_token. Add the token to the "
+                "subject or body and resend.",
+                thread_id, msg_id_header, references)
+        except Exception:
+            log.exception("could not send command_token notice for %s", msg_id)
         gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
         return
-    msg_id_header = msg.get("Message-ID", "")
-    references = msg.get("References", "")
-    thread_id = full["threadId"]
+    if COMMAND_TOKEN:
+        # the secret authenticates the sender only: keep it out of agent
+        # prompts, terminal commands, session titles and logs
+        body = body.replace(COMMAND_TOKEN, "")
+        subject = subject.replace(COMMAND_TOKEN, "").strip() or "(no subject)"
     log.info("handling %r from %s (thread %s)", subject, sender_addr, thread_id)
 
     # Reply commands (/status, /sessions, ...) are answered locally. A
@@ -439,11 +480,7 @@ def _handle_message(svc, ref, labels, thread_sessions, backend):
                 pass
             path = ATTACHMENT_DIR / f"{thread_id[:8]}-{len(att_paths)}-{name}"
             att_paths.append(path)  # before write: cleanup covers partial writes
-            path.write_bytes(data)
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
+            write_private(path, data)
             log.info("attachment saved: %s (%d bytes)", name, len(data))
     except Exception:
         # don't leave half-saved attachments behind when extraction fails
