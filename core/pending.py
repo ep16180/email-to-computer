@@ -7,8 +7,10 @@ agent conversation. After MAX_SEND_ATTEMPTS failures the message is labeled
 with FAILED_LABEL and dropped.
 
 Keyed by Gmail message id. Atomic writes, same pattern as sessions.py.
+Stored replies can hold agent output — written 0600.
 """
 import json
+import os
 
 from .config import PENDING_FILE
 
@@ -22,6 +24,10 @@ def load_pending():
 def save_pending(pending):
     tmp = PENDING_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(pending, indent=2))
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     tmp.replace(PENDING_FILE)
 
 

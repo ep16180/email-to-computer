@@ -120,9 +120,10 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `opencode_bin` | `opencode` | Path/name of the opencode binary (resolved via `PATH`). |
 | `opencode_model` | `null` | Optional model override in `provider/model` form (e.g. `anthropic/claude-sonnet-4-5`). |
 | `opencode_args` | `[]` | Extra CLI args appended to every `opencode run` invocation. |
-| `opencode_timeout` | `null` | Seconds before a stuck opencode run is killed. Defaults to `qwen_timeout`. |
+| `opencode_timeout` | `null` | Seconds before a stuck opencode run is killed. Defaults to `qwen_timeout`. Note: the opencode *server-side* run can continue after the client is killed — only the CLI process is terminated. |
 | `opencode_auto_approve` | `true` | Pass `--auto` to opencode: auto-approve permissions not explicitly denied. See [Security](#security). |
 | `terminal_timeout` | `120` | Seconds a `/terminal`-mode command may run before the whole process group is killed. |
+| `command_token` | `null` | Optional shared secret: when set, every email must contain it in the subject or body (the `From:` header alone is spoofable). Messages without it are ignored. |
 | `log_file` | `null` | Optional additional log file (stderr is always logged). |
 | `progress_updates` | `"off"` | `"off"` \| `"tools"` \| `"all"` \| `"live"` — `tools`/`all` email batched TUI-style digests during a run; `live` emails every event individually. |
 | `progress_batch_events` | `5` | Digest flush threshold: buffered events. |
@@ -301,11 +302,12 @@ runs it. Every reply states the mode in its footer (`[agent mode]`, `[terminal m
 
 Details: each message gets a **fresh** `/bin/bash` shell in the agent workspace
 (`agent_cwd`) — `cd` does not persist between messages; stdout+stderr are merged and
-capped at 64 KB (head+tail kept); commands are killed after `terminal_timeout` seconds
-(default 120) — the whole process group, children included. A trailing signature
+capped at 64 KB (head+tail kept, captured with bounded memory); commands are killed after
+`terminal_timeout` seconds (default 120) — the whole process group. A trailing signature
 (`signature_suffix`) is stripped from terminal bodies; attachments are ignored in
 terminal mode. Terminal mode works on either backend and survives `/new` in the thread
-(it is dropped when the thread mapping is deleted, e.g. by `/delete`).
+(it is dropped when the thread mapping is deleted, e.g. by `/delete`), and is **refused
+while `approval_mode: "confirm"`** so shell commands can't bypass the email approval gate.
 
 Run state (`/status`, `/tail`, digests) is in-memory: rebuilt per run, lost on daemon
 restart — the mailbox stays the source of truth.
@@ -410,6 +412,15 @@ On Linux headless servers, user services survive logout if lingering is enabled:
   remote console: the sender can run any command your user account can, with no AI filter
   in between — the same trust level as the agent backends' `--auto` defaults, reachable
   without prompting the agent. Only `/terminal exit` (or a deleted thread mapping) ends it.
+  Terminal mode is **refused while `approval_mode: "confirm"`** — shell commands would
+  bypass the email approval gate. Terminal output capture is bounded in memory
+  (head+tail, 64 KB kept); a command can still detach children with `setsid`, which
+  escape the timeout's process-group kill.
+- **Optional shared secret against From-spoofing.** The allowlist trusts the `From:`
+  header, which Gmail returns verbatim (and the poll query's `in:anywhere` includes
+  Spam). Set `command_token` in `config.json` and every email must contain that secret
+  in its subject or body — messages without it are ignored (commands, agent prompts,
+  terminal commands, and approval decisions alike).
 - **Write isolation is a deliberate choice.** With qwen's default `bypass_permissions` — or
   opencode's default `opencode_auto_approve: true` (`--auto`) — the agent can do anything
   your user account can; `agent_cwd` is a convention, **not a sandbox** (the daemon logs a

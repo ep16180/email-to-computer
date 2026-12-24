@@ -8,13 +8,21 @@ Each message gets a FRESH /bin/bash shell in the agent workspace (cd does not
 persist between messages). Commands run as the daemon's user with its full
 privileges — only reachable by the allowlisted sender, the same trust level
 as the opencode backend's --auto mode.
+
+Output capture is BOUNDED IN MEMORY: only the first HEAD and last TAIL bytes
+are kept, so a chatty command (`yes`, `cat /dev/zero`) cannot exhaust RAM —
+the reply keeps head+tail with a truncation note. A timeout or /stop kills
+the whole process group. Limitation: a command can detach children with
+setsid; those escape the process-group kill (no cgroups on macOS) — the
+timeout still bounds how long they can run.
 """
 import logging
 import os
-import signal
 import subprocess
+import threading
 import time
 
+from agents import procutil
 from core.config import AGENT_CWD, TERMINAL_TIMEOUT
 
 log = logging.getLogger("email-agent")
@@ -22,15 +30,23 @@ log = logging.getLogger("email-agent")
 SHELL_BIN = "/bin/bash"
 TIMEOUT = TERMINAL_TIMEOUT          # seconds; config: terminal_timeout
 MAX_OUTPUT = 64 * 1024              # head+tail cap on the replied output
+_HEAD = MAX_OUTPUT * 2 // 3
+_TAIL = MAX_OUTPUT - _HEAD
+
+# environment whitelist: terminal commands must not inherit daemon-env secrets
+_ENV_KEYS = ("HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
+             "TMPDIR", "TMP", "TEMP", "SSH_AUTH_SOCK")
+_ENV_PATH_EXTRAS = ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
+                    os.path.expanduser("~/.opencode/bin"))
 
 
 def terminal_env():
-    """Daemon env plus the usual user-bin locations — launchd hands the
-    daemon a minimal PATH, and terminal users expect brew/opencode tools."""
-    env = dict(os.environ)
-    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-    for extra in ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
-                  os.path.expanduser("~/.opencode/bin")):
+    """Minimal env for terminal commands: whitelisted non-secret vars plus a
+    PATH that includes the usual user-bin locations (launchd gives the daemon
+    a minimal PATH, and terminal users expect brew/opencode tools)."""
+    env = {k: os.environ[k] for k in _ENV_KEYS if k in os.environ}
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    for extra in _ENV_PATH_EXTRAS:
         if extra not in parts:
             parts.append(extra)
     env["PATH"] = os.pathsep.join(parts)
@@ -50,67 +66,69 @@ def cap_output(text, limit=MAX_OUTPUT):
     return text[:head] + marker + text[-tail:], True
 
 
-def _kill_group(proc):
-    # the command runs in its own session/group (start_new_session), so one
-    # signal takes down the shell AND everything it spawned
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.kill()
-        except Exception:
-            pass
-
-
 def run_command(command, cwd=None, timeout=None, stop_event=None):
     """Run `command` in a fresh shell. Returns
     (output, exit_code, timed_out, stopped, truncated).
 
-    stdout+stderr are merged into `output`. A timeout or a set stop_event
-    kills the whole process group; whatever output was buffered is still
-    collected.
+    stdout+stderr are merged into `output` (decoded utf-8/replace, so binary
+    output cannot crash the capture). Memory stays bounded: only the first
+    _HEAD and last _TAIL bytes are retained while the command runs. A timeout
+    or a set stop_event kills the whole process group; buffered output is
+    still collected.
     """
     timeout = int(timeout or TIMEOUT)
     proc = subprocess.Popen(
         [SHELL_BIN, "-c", str(command)],
         cwd=str(cwd or AGENT_CWD), stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, start_new_session=True, env=terminal_env())
-    output = ""
+        start_new_session=True, env=terminal_env())
+    buf = {"total": 0, "head": b"", "tail": b""}
+
+    def reader():
+        # bounded capture: first _HEAD bytes + last _TAIL bytes, nothing else
+        while True:
+            try:
+                chunk = proc.stdout.read(65536)
+            except (ValueError, OSError):
+                break
+            if not chunk:
+                break
+            buf["total"] += len(chunk)
+            if len(buf["head"]) < _HEAD:
+                take = min(len(chunk), _HEAD - len(buf["head"]))
+                buf["head"] += chunk[:take]
+                chunk = chunk[take:]
+            if chunk:
+                buf["tail"] = (buf["tail"] + chunk)[-_TAIL:]
+
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    reader_thread.start()
     timed_out = stopped = False
     deadline = time.monotonic() + max(1, timeout)
-    try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                break
-            if stop_event is not None and stop_event.is_set():
-                stopped = True
-                break
-            try:
-                # communicate() is resumable after TimeoutExpired, so polling
-                # in small slices keeps a stop request responsive without
-                # losing output
-                out, _ = proc.communicate(timeout=min(remaining, 0.5))
-                output = out or ""
-                break
-            except subprocess.TimeoutExpired:
-                continue
-    finally:
-        if timed_out or stopped or proc.poll() is None:
-            _kill_group(proc)
-            try:
-                more, _ = proc.communicate(timeout=10)
-                output = (output or "") + (more or "")
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    output, _ = proc.communicate(timeout=10)
-                except Exception:
-                    output = output or ""
-    output, truncated = cap_output(output)
-    log.info("terminal command: %r -> exit %s%s",
-             " ".join(str(command).split())[:200], proc.returncode,
-             " (killed)" if timed_out or stopped else "")
-    return output, proc.returncode, timed_out, stopped, truncated
+    while proc.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        if stop_event is not None and stop_event.is_set():
+            stopped = True
+            break
+        time.sleep(0.1)
+    if proc.poll() is None:
+        procutil.kill_group(proc)
+    reader_thread.join(timeout=10)
+    total = buf["total"]
+    head, tail = buf["head"], buf["tail"]
+    omitted = total - (len(head) + len(tail))
+    if omitted <= 0:
+        raw, truncated = head + tail, False
+    else:
+        marker = (f"\n... [{omitted:,} characters truncated: head {len(head):,} "
+                  f"+ tail {len(tail):,} kept] ...\n").encode()
+        raw, truncated = head + marker + tail, True
+    output = raw.decode("utf-8", "replace")
+    exit_code = proc.wait()
+    log.info("terminal command: %r -> exit %s%s (%d bytes captured)",
+             " ".join(str(command).split())[:200], exit_code,
+             " (killed)" if timed_out or stopped else "", total)
+    return output, exit_code, timed_out, stopped, truncated

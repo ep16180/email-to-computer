@@ -76,6 +76,19 @@ def strip_quoted(text):
     return "\n".join(out).strip()
 
 
+def message_has_token(text, subject, token):
+    """Shared-secret sender gate (config: command_token).
+
+    The From: header is spoofable (Gmail's API returns it verbatim, and the
+    poll query's in:anywhere includes Spam), so when command_token is set,
+    every email must carry the secret in its quote-stripped body or subject.
+    Empty token = check disabled.
+    """
+    if not token:
+        return True
+    return token in str(text or "") or token in str(subject or "")
+
+
 # ---------- reply commands (/status, /sessions, ...) ----------
 
 COMMAND_RE = re.compile(r"^/([A-Za-z]\w*)(?:[ \t]+(.*))?$")

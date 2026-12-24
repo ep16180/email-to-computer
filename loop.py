@@ -104,6 +104,15 @@ def main():
         log_path = os.path.expanduser(str(config.CFG["log_file"]))
         os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
         handlers.append(logging.FileHandler(log_path))
+        try:
+            os.chmod(log_path, 0o600)   # logs can hold email/agent content
+        except OSError:
+            pass
+    # the launchd-managed agent.log gets the same treatment
+    try:
+        os.chmod(config.ROOT / "agent.log", 0o600)
+    except OSError:
+        pass
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
@@ -148,7 +157,8 @@ def main():
                 log.warning("approval_timeout (%ss) >= %s timeout (%ss): a waiting "
                             "approval can be killed mid-wait — raise the timeout",
                             config.APPROVAL_TIMEOUT, backend.name, backend.timeout)
-            for stale in config.APPROVALS_DIR.glob("*"):
+            for stale in list(config.APPROVALS_DIR.glob("*.json")) + list(
+                    config.APPROVALS_DIR.glob("*.decision")):
                 stale.unlink(missing_ok=True)
             log.info("approval_mode=confirm: gated tools %s, reply window %ss",
                      config.APPROVAL_TOOLS, config.APPROVAL_TIMEOUT)

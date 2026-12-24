@@ -14,6 +14,7 @@ import threading
 import uuid
 from pathlib import Path
 
+from agents import procutil
 from core import parse
 from core.config import (AGENT_CWD, APPROVAL_MODE, APPROVAL_TIMEOUT,
                          APPROVALS_DIR, APPROVAL_TOOLS, PERMISSION_MODE,
@@ -67,8 +68,9 @@ def parse_qwen_output(stdout):
 def _run_stream(args, prompt, on_event=None):
     """Run a stream-json command, logging actions live (helper entrypoint)."""
     proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
-    return _consume_stream(proc, prompt, on_event)
+                            stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)  # own group: watchdog can
+    return _consume_stream(proc, prompt, on_event)   # kill the group safely
 
 
 def _drain_stderr(proc, chunks):
@@ -107,7 +109,7 @@ def _consume_stream(proc, prompt, on_event=None):
             finished.set()
             return
         timed_out.set()
-        proc.kill()
+        procutil.kill_group(proc)
 
     threading.Thread(target=watchdog, daemon=True).start()
     try:
@@ -228,20 +230,27 @@ def run_qwen(prompt, session_id, resume, attachments=(), on_event=None):
     proc = subprocess.Popen(
         base + ["--output-format", "stream-json"] + sid_args,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, env=env)
+        text=True, env=env, start_new_session=True)
     text = _consume_stream(proc, prompt, on_event)
     if text is not None:
         return text
     log.warning("stream-json produced no result; falling back to json format")
 
     args = base + ["--output-format", "json"] + sid_args
-    proc = subprocess.run(args, input=prompt, capture_output=True, text=True,
-                          timeout=QWEN_TIMEOUT, env=env)
+    proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, env=env,
+                            start_new_session=True)
+    try:
+        stdout, stderr = proc.communicate(input=prompt, timeout=QWEN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        procutil.kill_group(proc)   # shell + everything it spawned
+        proc.communicate()
+        raise subprocess.TimeoutExpired(args, QWEN_TIMEOUT)
     if proc.returncode != 0 and resume:
         log.warning("qwen --resume failed (rc=%s), starting fresh session", proc.returncode)
         return run_qwen(prompt, session_id, resume=False, attachments=attachments,
                         on_event=on_event)
     if proc.returncode != 0:
-        raise RuntimeError(f"qwen exited {proc.returncode}: {proc.stderr[-2000:]}")
-    return parse_qwen_output(proc.stdout)
+        raise RuntimeError(f"qwen exited {proc.returncode}: {stderr[-2000:]}")
+    return parse_qwen_output(stdout)
 

@@ -13,14 +13,15 @@ them as normal conversation after the run finishes.
 import base64
 import json
 import logging
+import os
 import threading
 from email import message_from_bytes
 from email.utils import parseaddr
 from pathlib import Path
 
 from core import gmail, parse
-from core.config import (ALLOWED_SENDERS, PROCESSED_LABEL, STATUS_LABELS,
-                         UI_LABELS)
+from core.config import (ALLOWED_SENDERS, COMMAND_TOKEN, PROCESSED_LABEL,
+                         STATUS_LABELS, UI_LABELS)
 
 log = logging.getLogger("email-agent")
 
@@ -58,6 +59,10 @@ class ApprovalsManager:
 
     def start(self):
         self.dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.dir, 0o700)   # request files can hold tool inputs
+        except OSError:
+            pass
         self._seen_msg_ids = self._list_thread_msg_ids()
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -147,6 +152,11 @@ class ApprovalsManager:
             if sender not in ALLOWED_SENDERS:
                 continue  # our own updates, or non-allowlisted noise
             text = parse.strip_quoted(parse.extract_body(msg)).strip()
+            # shared-secret gate: a decision only counts when the email also
+            # carries the configured command token (From: is spoofable)
+            if not parse.message_has_token(text, msg.get("Subject", ""),
+                                           COMMAND_TOKEN):
+                continue
             word = text.split()[0].lower().strip(".,!:") if text else ""
             # a "/"-prefixed word is a command: /yes /no /stop still count as
             # decisions, but /status etc. fall through to the main loop
@@ -163,6 +173,10 @@ class ApprovalsManager:
                 log.warning("approval reply %r but no pending request", word)
                 continue
             (self.dir / f"{rid}.decision").write_text(decision)
+            try:
+                os.chmod(self.dir / f"{rid}.decision", 0o600)
+            except OSError:
+                pass
             gmail.mark_message(self.svc, msg_id, self.labels[PROCESSED_LABEL])
             if self._oldest_pending() is None:
                 # keep the badge while other gates are still open

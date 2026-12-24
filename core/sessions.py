@@ -3,8 +3,10 @@
 Values are dicts: {"session_id": str, "title": str, "status": str,
 "updated": float}. Older installs stored bare session-id strings;
 session_info() reads both formats so an existing sessions.json keeps working.
+State files can hold email subjects/replies — written 0600.
 """
 import json
+import os
 import time
 
 from .config import SESSIONS_FILE
@@ -19,6 +21,10 @@ def load_sessions():
 def save_sessions(sessions):
     tmp = SESSIONS_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(sessions, indent=2))
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     tmp.replace(SESSIONS_FILE)
 
 

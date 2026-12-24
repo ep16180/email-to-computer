@@ -35,6 +35,10 @@ def main():
 
     rid = uuid.uuid4().hex[:12]
     os.makedirs(approvals_dir, exist_ok=True)
+    try:
+        os.chmod(approvals_dir, 0o700)  # request files can hold tool inputs
+    except OSError:
+        pass
     request_path = os.path.join(approvals_dir, f"{rid}.json")
     decision_path = os.path.join(approvals_dir, f"{rid}.decision")
     request = {
@@ -47,6 +51,7 @@ def main():
     try:
         with open(request_path, "w") as f:
             json.dump(request, f, indent=2)
+        os.chmod(request_path, 0o600)
     except OSError as exc:
         sys.stderr.write(f"approval gate: cannot write request file ({exc})")
         return 2

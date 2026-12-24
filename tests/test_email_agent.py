@@ -564,7 +564,8 @@ fake_oc.chmod(0o755)
 
 events = []
 proc = subprocess.Popen([str(fake_oc), "ok"], stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        start_new_session=True)
 text = opencode._consume_stream(proc, on_event=lambda k, p: events.append((k, p)))
 check("opencode final answer = text after last tool", text == "FINAL OPENCODE ANSWER",
       repr(text))
@@ -577,7 +578,8 @@ check("opencode tool payload has name+input",
 
 # narration before a tool call is dropped from the answer
 proc2 = subprocess.Popen([str(fake_oc), "ok"], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True)
 text2 = opencode._consume_stream(proc2)
 check("pre-tool narration not in answer", "let me look" not in (text2 or ""), repr(text2))
 
@@ -1299,7 +1301,8 @@ sys.exit(0)
 fake_oc2.chmod(0o755)
 evs = []
 proc = subprocess.Popen([str(fake_oc2)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE, text=True)
+                        stderr=subprocess.PIPE, text=True,
+                        start_new_session=True)  # own group: stop/timeout kills
 text = opencode._consume_stream(proc, on_event=lambda k, p: evs.append((k, p)))
 kinds = [k for k, _ in evs]
 check("tool_result emitted for completed tool", "tool_result" in kinds, str(kinds))
@@ -1323,7 +1326,8 @@ fake_oc3.chmod(0o755)
 stop_ev = __import__("threading").Event()
 stop_ev.set()
 proc3 = subprocess.Popen([str(fake_oc3)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, text=True)
+                         stderr=subprocess.PIPE, text=True,
+                         start_new_session=True)
 text3 = opencode._consume_stream(proc3, stop_event=stop_ev)
 check("stop_event -> '' and no answer", text3 == "", repr(text3))
 proc3.wait(timeout=5)
@@ -2636,6 +2640,7 @@ if args == ["debug", "agents"]:
         {"id": "title", "name": "Title", "description": "Hidden",
          "mode": "primary", "hidden": True},
         {"id": "bad id", "name": "Bad", "mode": "primary"},
+        {"id": "-dash", "name": "Dash", "mode": "primary"},
     ]))
     sys.exit(0)
 if args == ["models"]:
@@ -2646,6 +2651,7 @@ if args == ["models"]:
     print("# comment")
     print("bad line")
     print("vendor/model-c#high")
+    print("-vendor/model-d")
     sys.exit(0)
 if args == ["debug", "config"]:
     print(json.dumps([
@@ -3127,6 +3133,8 @@ orig_prog_t, orig_ap_t = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
 orig_label_t = tui_mod.MODE_LABEL
 orig_sig_t = dispatch.SIGNATURE_SUFFIX
+orig_ap_cmd_t = cmd_mod.APPROVAL_MODE
+cmd_mod.APPROVAL_MODE = "off"  # hermetic: /terminal enter must not be refused
 # the dev machine has no ~/email-agent-workspace: terminal commands run in the
 # test tempdir instead (AGENT_CWD is read per call in terminal.run_command)
 
@@ -3380,9 +3388,160 @@ with tempfile.TemporaryDirectory() as tdTC:
     finally:
         core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfT, orig_sfT
         terminal_mod.AGENT_CWD = orig_cwd_t
+        cmd_mod.APPROVAL_MODE = orig_ap_cmd_t
 core_gmail.send_reply = orig_send_t
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog_t, orig_ap_t
 tui_mod.MODE_LABEL = orig_label_t
+
+# ---------- security hardening ----------
+print("[security hardening]")
+
+# bounded capture: chatty commands cannot exhaust memory
+with tempfile.TemporaryDirectory() as tdU:
+    out, code, to, st, tr = terminal_mod.run_command("seq 1 20000", cwd=tdU)
+    check("run_command output bounded+truncated",
+          tr and len(out) <= terminal_mod.MAX_OUTPUT + 200 and "20000" in out,
+          f"tr={tr} len={len(out)}")
+    t0 = time.time()
+    out, code, to, st, tr = terminal_mod.run_command("yes", cwd=tdU, timeout=1)
+    check("run_command chatty command bounded in memory",
+          to and len(out) <= terminal_mod.MAX_OUTPUT + 200
+          and time.time() - t0 < 6,
+          f"to={to} len={len(out)}")
+os.environ["EMAIL_AGENT_TEST_SECRET"] = "hidden"
+try:
+    env = terminal_mod.terminal_env()
+    check("terminal_env drops daemon secrets",
+          "EMAIL_AGENT_TEST_SECRET" not in env and "PATH" in env and "HOME" in env,
+          str(sorted(env)))
+finally:
+    del os.environ["EMAIL_AGENT_TEST_SECRET"]
+# shared-secret token helper
+check("message_has_token disabled when unset",
+      core_parse.message_has_token("anything", "s", ""))
+check("message_has_token body+subject",
+      core_parse.message_has_token("run tok123", "", "tok123")
+      and core_parse.message_has_token("", "Re: tok123", "tok123"))
+check("message_has_token rejects missing",
+      not core_parse.message_has_token("run", "s", "tok123"))
+# dash-prefixed agent/model overrides are rejected (argv flag injection)
+for kw in ({"agent": "-x"}, {"model": "-m"}):
+    try:
+        opencode.build_args("ses_x", **kw)
+        check(f"build_args rejects dash {list(kw)[0]}", False)
+    except ValueError:
+        check(f"build_args rejects dash {list(kw)[0]}", True)
+# state files written 0600 (they hold email/agent content)
+with tempfile.TemporaryDirectory() as tdP:
+    orig_sfP, orig_pfP = core_sessions.SESSIONS_FILE, core_pending.PENDING_FILE
+    core_sessions.SESSIONS_FILE = Path(tdP) / "sessions.json"
+    core_pending.PENDING_FILE = Path(tdP) / "pending.json"
+    try:
+        core_sessions.save_sessions({"t": core_sessions.new_entry("ses_p", "x")})
+        mode = os.stat(core_sessions.SESSIONS_FILE).st_mode & 0o777
+        check("sessions.json written 0600", mode == 0o600, oct(mode))
+        core_pending.save_pending({"m": {"msg_id": "m"}})
+        mode = os.stat(core_pending.PENDING_FILE).st_mode & 0o777
+        check("send_pending.json written 0600", mode == 0o600, oct(mode))
+    finally:
+        core_sessions.SESSIONS_FILE, core_pending.PENDING_FILE = orig_sfP, orig_pfP
+
+# dispatch-level: token gate, FAILED-label guard, subject collapse, banners
+sec_sends = []
+def capture_send_sec(svc, to, subject, body, thread_id, irt, refs, **kw):
+    sec_sends.append((subject, body))
+    return {"id": "s"}
+orig_send_sec = core_gmail.send_reply
+core_gmail.send_reply = capture_send_sec
+orig_prog_s, orig_ap_s = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
+orig_tok_s = dispatch.COMMAND_TOKEN
+orig_label_s = tui_mod.MODE_LABEL
+orig_ap_cmd_s = cmd_mod.APPROVAL_MODE
+cmd_mod.APPROVAL_MODE = "off"
+
+with tempfile.TemporaryDirectory() as tdS:
+    orig_pfS, orig_sfS = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(tdS) / "pending.json"
+    core_sessions.SESSIONS_FILE = Path(tdS) / "sessions.json"
+    seqS = [0]
+    def run_sec_cmd(body, thread, ts, backend=None, subject="sectest"):
+        sec_sends.clear()
+        seqS[0] += 1
+        mid = f"m-sec{seqS[0]}"
+        svcS = FakeSvcCmd()
+        svcS.u.msgs.raws[mid] = cmd_msg_raw(body, subject=subject)
+        svcS.u.msgs.threads[mid] = thread
+        dispatch.handle_message(svcS, {"id": mid}, LABELS, ts,
+                                backend or TermBackend)
+        return list(sec_sends), svcS
+    try:
+        # command_token: messages without the secret are ignored entirely
+        dispatch.COMMAND_TOKEN = "sekret-token"
+        tsK = {}
+        TermBackend.RAN = []
+        r, svcK = run_sec_cmd("do a task", "t-K", tsK)
+        check("token required: no agent run", TermBackend.RAN == [],
+              str(TermBackend.RAN))
+        check("token required: processed, no reply",
+              svcK.u.msgs.labeled == [("m-sec1", "P")] and r == [],
+              f"{svcK.u.msgs.labeled} {r}")
+        r, svcK = run_sec_cmd("do a task\nsekret-token", "t-K", tsK)
+        check("token in body accepted",
+              TermBackend.RAN and "do a task" in TermBackend.RAN[-1]["prompt"]
+              and any("TERM AGENT ANSWER" in b for _, b in r), str(r)[:200])
+        TermBackend.RAN = []
+        r, svcK = run_sec_cmd("do a task", "t-K", tsK,
+                              subject="task sekret-token")
+        check("token in subject accepted",
+              TermBackend.RAN and "do a task" in TermBackend.RAN[-1]["prompt"],
+              str(TermBackend.RAN))
+        dispatch.COMMAND_TOKEN = orig_tok_s
+        # unhandled processing error -> FAILED label (never re-run forever)
+        orig_deliver = dispatch._deliver_reply
+        def boom_deliver(*a, **k):
+            raise RuntimeError("deliver boom")
+        dispatch._deliver_reply = boom_deliver
+        try:
+            TermBackend.RAN = []
+            r, svcE = run_sec_cmd("hello", "t-E", {})
+            check("unhandled error -> FAILED label",
+                  svcE.u.msgs.labeled == [("m-sec4", "F")],
+                  str(svcE.u.msgs.labeled))
+            check("unhandled error -> agent ran exactly once",
+                  len(TermBackend.RAN) == 1, str(TermBackend.RAN))
+        finally:
+            dispatch._deliver_reply = orig_deliver
+        # subject whitespace collapsed (folded headers can't break replies)
+        r, svcS = run_sec_cmd("hello", "t-S", {}, subject="a  b   c")
+        check("subject whitespace collapsed in reply",
+              r and r[0][0] == "a b c", str(r)[:200])
+        # terminal enter refused while approval_mode=confirm
+        cmd_mod.APPROVAL_MODE = "confirm"
+        try:
+            tsC = {}
+            r, svcC = run_sec_cmd("/terminal", "t-C", tsC)
+            check("terminal refused under approval_mode=confirm",
+                  len(r) == 1
+                  and "disabled while approval_mode=confirm" in r[0][1]
+                  and "t-C" not in tsC, str(r)[:250])
+        finally:
+            cmd_mod.APPROVAL_MODE = "off"
+        # enter/exit banners carry the NEW mode in their footer badge
+        tsB = {}
+        r, _ = run_sec_cmd("/terminal", "t-B", tsB)
+        check("enter banner badge shows terminal mode",
+              len(r) == 1 and "[terminal mode]" in r[0][1], str(r)[:250])
+        r, _ = run_sec_cmd("/terminal exit", "t-B", tsB)
+        check("exit banner badge shows agent mode",
+              len(r) == 1 and "[agent mode]" in r[0][1], str(r)[:250])
+    finally:
+        core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfS, orig_sfS
+core_gmail.send_reply = orig_send_sec
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog_s, orig_ap_s
+dispatch.COMMAND_TOKEN = orig_tok_s
+tui_mod.MODE_LABEL = orig_label_s
+cmd_mod.APPROVAL_MODE = orig_ap_cmd_s
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

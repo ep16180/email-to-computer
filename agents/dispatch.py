@@ -43,6 +43,7 @@ Bare ("-nc") threads intercept only /terminal and /stop; every other
 """
 import base64
 import logging
+import os
 import subprocess
 
 from email import message_from_bytes
@@ -52,10 +53,11 @@ from agents import commands, progress, terminal, tui, ui
 from agents.approvals import ApprovalsManager
 from core import gmail, parse, pending, runstate, sessions, version
 from core.config import (ALLOWED_SENDERS, APPROVAL_MODE, APPROVAL_TIMEOUT,
-                         APPROVALS_DIR, ATTACHMENT_DIR, FAILED_LABEL,
-                         MAX_SEND_ATTEMPTS, PROCESSED_LABEL, PROGRESS_UPDATES,
-                         PROGRESS_BATCH_EVENTS, PROGRESS_FLUSH_SECONDS,
-                         SIGNATURE_SUFFIX, STATUS_LABELS)
+                         APPROVALS_DIR, ATTACHMENT_DIR, COMMAND_TOKEN,
+                         FAILED_LABEL, MAX_SEND_ATTEMPTS, PROCESSED_LABEL,
+                         PROGRESS_UPDATES, PROGRESS_BATCH_EVENTS,
+                         PROGRESS_FLUSH_SECONDS, SIGNATURE_SUFFIX,
+                         STATUS_LABELS)
 
 log = logging.getLogger("email-agent")
 
@@ -187,6 +189,21 @@ def _run_terminal(svc, labels, msg_id, sender_addr, subject, thread_id,
 
 
 def handle_message(svc, ref, labels, thread_sessions, backend):
+    """Top-level guard: an unexpected processing error must never leave the
+    message unprocessed — that would re-run the agent/terminal command on
+    every poll pass (duplicate side effects). Label it FAILED instead; an
+    operator clears the label to retry (same pattern as send failures)."""
+    try:
+        _handle_message(svc, ref, labels, thread_sessions, backend)
+    except Exception:
+        log.exception("unhandled error processing message %s", ref.get("id"))
+        try:
+            gmail.mark_message(svc, ref["id"], labels[FAILED_LABEL])
+        except Exception:
+            log.exception("could not label message %s as failed", ref.get("id"))
+
+
+def _handle_message(svc, ref, labels, thread_sessions, backend):
     """labels: {label_name: label_id} from gmail.ensure_labels().
 
     Send failures never lose the reply: it is persisted in the pending store
@@ -226,8 +243,16 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
         gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
         return
 
-    subject = (msg.get("Subject") or "(no subject)").strip()
+    subject = " ".join(str(msg.get("Subject") or "(no subject)").split()) \
+        or "(no subject)"
     body = parse.strip_quoted(parse.extract_body(msg))
+    # shared-secret gate (config: command_token): the From: header is
+    # spoofable, so when a token is configured every email must carry it
+    if not parse.message_has_token(body, subject, COMMAND_TOKEN):
+        log.warning("message %s from %s lacks the configured command token; "
+                    "ignored", msg_id, sender_addr)
+        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
+        return
     msg_id_header = msg.get("Message-ID", "")
     references = msg.get("References", "")
     thread_id = full["threadId"]
@@ -307,9 +332,17 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
                 log.warning("skipping oversized attachment %s (%d bytes)", name, len(data))
                 continue
             ATTACHMENT_DIR.mkdir(exist_ok=True)
+            try:
+                os.chmod(ATTACHMENT_DIR, 0o700)
+            except OSError:
+                pass
             path = ATTACHMENT_DIR / f"{thread_id[:8]}-{len(att_paths)}-{name}"
             att_paths.append(path)  # before write: cleanup covers partial writes
             path.write_bytes(data)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
             log.info("attachment saved: %s (%d bytes)", name, len(data))
     except Exception:
         # don't leave half-saved attachments behind when extraction fails

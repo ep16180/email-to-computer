@@ -31,5 +31,6 @@
   "signature_suffix": ["Best regards,", "Your Name"],
   "approval_mode": "off",
   "approval_tools": ["Bash", "Write", "Edit"],
-  "approval_timeout": 600
+  "approval_timeout": 600,
+  "command_token": null
 }

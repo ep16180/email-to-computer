@@ -72,6 +72,8 @@ DEFAULTS = {
     "approval_mode": "off",      # off | confirm — gate approval_tools on an email reply
     "approval_tools": ["Bash", "Write", "Edit"],
     "approval_timeout": 600,     # seconds a tool call waits for an approval reply
+    "command_token": None,       # optional shared secret: every email must contain
+                                 # it in the subject or body (From: is spoofable)
 }
 
 
@@ -129,6 +131,7 @@ UI_DAEMON_ADDRESS = CFG.get("ui_daemon_address") or FROM_ADDRESS
 PROGRESS_BATCH_EVENTS = int(CFG["progress_batch_events"])
 PROGRESS_FLUSH_SECONDS = int(CFG["progress_flush_seconds"])
 SIGNATURE_SUFFIX = [str(s) for s in (CFG.get("signature_suffix") or []) if str(s).strip()]
+COMMAND_TOKEN = str(CFG.get("command_token") or "").strip()
 UPDATE_CHECK = _as_bool(CFG["update_check"])
 UPDATE_CHECK_HOURS = int(CFG["update_check_hours"])
 UPDATE_REPO = str(CFG["update_repo"])

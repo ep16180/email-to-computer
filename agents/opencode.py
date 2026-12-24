@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import threading
 
+from agents import procutil
 from core import parse
 from core.config import (AGENT_CWD, APPROVAL_MODE, CFG, OPENCODE_AUTO_APPROVE,
                          OPENCODE_TIMEOUT)
@@ -92,8 +93,10 @@ def list_sessions(limit=50):
 
 
 _SESSION_ID_RE = re.compile(r"ses_[A-Za-z0-9_-]{1,128}")
-_AGENT_ID_RE = re.compile(r"[A-Za-z0-9_./-]{1,120}")
-_MODEL_RE = re.compile(r"[A-Za-z0-9_./#-]{1,200}")
+# first char may not be "-": values are passed as separate argv elements after
+# --agent/--model, and a leading dash would be parsed as a flag
+_AGENT_ID_RE = re.compile(r"[A-Za-z0-9_./][A-Za-z0-9_./-]{0,119}")
+_MODEL_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./#-]{0,199}")
 
 
 def list_agents():
@@ -211,11 +214,15 @@ def delete_session(session_id):
 
 
 def build_args(session_id, attachments=(), title=None, agent=None, model=None):
+    if agent and str(agent).startswith("-"):
+        raise ValueError(f"invalid agent override: {agent!r}")
+    effective_model = model or CFG.get("opencode_model")
+    if effective_model and str(effective_model).startswith("-"):
+        raise ValueError(f"invalid model override: {effective_model!r}")
     base = [OPENCODE_BIN, "run", "--format", "json",
             "--session", session_id, "--title", session_title(title)]
     if OPENCODE_AUTO_APPROVE:
         base.append("--auto")
-    effective_model = model or CFG.get("opencode_model")
     if effective_model:
         base += ["--model", str(effective_model)]
     if agent:
@@ -264,7 +271,7 @@ def _consume_stream(proc, on_event=None, stop_event=None):
             finished.set()
             return
         timed_out.set()
-        proc.kill()
+        procutil.kill_group(proc)
 
     threading.Thread(target=watchdog, daemon=True).start()
 
@@ -276,7 +283,7 @@ def _consume_stream(proc, on_event=None, stop_event=None):
             if stop_event is not None and stop_event.is_set():
                 log.info("stop requested; terminating opencode")
                 stopped = True
-                proc.terminate()
+                procutil.kill_group(proc)
                 break
             line = line.strip()
             if not line:
@@ -363,7 +370,8 @@ def _run_opencode(prompt, session_id, resume, attachments=(), on_event=None,
                       model=model) + [prompt]
     proc = subprocess.Popen(
         args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, cwd=AGENT_CWD)
+        stderr=subprocess.PIPE, text=True, cwd=AGENT_CWD,
+        start_new_session=True)
     text = _consume_stream(proc, on_event, stop_event=stop_event)
     if text is not None:
         # "" means the run was stopped by user request — not a failure to retry

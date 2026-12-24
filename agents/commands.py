@@ -17,6 +17,7 @@ import uuid
 
 from agents import terminal, tui, ui
 from core import gmail, runstate, sessions
+from core.config import APPROVAL_MODE
 
 log = logging.getLogger("email-agent")
 
@@ -441,9 +442,15 @@ def _terminal(ctx, args):
         info.pop("terminal", None)
         info.pop("terminal_bare", None)
         info["updated"] = time.time()
+        tui.MODE_LABEL = "agent mode"  # the banner must show the NEW mode
         return _commit_attach(
             ctx, info, lambda: tui.render_terminal_exit(),
             f"thread {ctx.thread_id} terminal mode off")
+    if APPROVAL_MODE == "confirm":
+        return tui.render_plain_notice(
+            "terminal mode is disabled while approval_mode=confirm: shell "
+            "commands would bypass the email approval gate. Turn "
+            "approval_mode off to use /terminal.")
     if on and bool(info.get("terminal_bare")) == bare:
         return tui.render_plain_notice(
             f"already in terminal mode ({'bare (-nc)' if bare else 'non-strict'}) — "
@@ -452,6 +459,7 @@ def _terminal(ctx, args):
     entry["terminal"] = True
     entry["terminal_bare"] = bare
     entry["updated"] = time.time()
+    tui.MODE_LABEL = "terminal mode (bare)" if bare else "terminal mode"
     return _commit_attach(
         ctx, entry, lambda: tui.render_terminal_enter(bare, terminal.TIMEOUT),
         f"thread {ctx.thread_id} terminal mode on "
