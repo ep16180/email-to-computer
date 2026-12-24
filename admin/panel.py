@@ -561,6 +561,13 @@ def run_daemon_action(action, root, dry_run=False):
             return True, ("stopped" if pids else "not running"), planned
         _kill_pids(_loop_pids(root))
         time.sleep(1)
+        # recheck before spawning: an old process that resisted SIGTERM must
+        # not be joined by a second daemon (duplicate mailbox polling)
+        survivors = _loop_pids(root)
+        if survivors:
+            return False, ("aborted: daemon process(es) survived SIGTERM "
+                           f"({', '.join(map(str, survivors))}) — stop them "
+                           "before retrying"), planned
         try:
             _spawn_loop(root)
         except OSError as exc:

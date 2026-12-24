@@ -4056,6 +4056,87 @@ if _panel_path.exists():
          admin_panel._plist_path,
          admin_panel.time) = _orig_ctl3
 
+    # --- process-mode restart: survivors abort before any spawn ---
+    _orig_ctl4 = (admin_panel._run, admin_panel._kill_pids,
+                  admin_panel._loop_pids, admin_panel._service_loaded,
+                  admin_panel._plist_path, admin_panel._spawn_loop,
+                  admin_panel.time)
+    try:
+        class _FakeTime4:
+            time = staticmethod(time.time)
+
+            @staticmethod
+            def sleep(_s):
+                pass
+
+        admin_panel.time = _FakeTime4
+        admin_panel._service_loaded = lambda: False
+        admin_panel._plist_path = lambda: Path("/nonexistent-svc.plist")
+        spawned = []
+        admin_panel._spawn_loop = lambda root: spawned.append(root)
+        killed = []
+        admin_panel._kill_pids = lambda pids: killed.extend(pids)
+        seq = {"n": 0, "vals": []}
+
+        def pids_seq(root):
+            seq["n"] += 1
+            return seq["vals"][min(seq["n"] - 1, len(seq["vals"]) - 1)]
+
+        admin_panel._loop_pids = pids_seq
+        with tempfile.TemporaryDirectory() as tdP:
+            proot = Path(tdP)
+            # resistant survivor -> abort, never spawn
+            spawned.clear()
+            killed.clear()
+            seq["n"], seq["vals"] = 0, [[4242], [4242], [4242]]
+            ok, msg, _ = admin_panel.run_daemon_action("restart", proot, False)
+            check("process restart: resistant survivor aborts before spawn",
+                  (not ok) and "survived" in msg and not spawned
+                  and killed == [4242],
+                  f"{ok} {msg} spawned={spawned}")
+            # survivor dies -> spawn proceeds
+            spawned.clear()
+            killed.clear()
+            seq["n"], seq["vals"] = 0, [[4242], [4242], [], [9999]]
+            ok, msg, _ = admin_panel.run_daemon_action("restart", proot, False)
+            check("process restart: spawns once the survivor is gone",
+                  ok and spawned == [proot] and killed == [4242],
+                  f"{ok} {msg} spawned={spawned}")
+    finally:
+        (admin_panel._run, admin_panel._kill_pids, admin_panel._loop_pids,
+         admin_panel._service_loaded, admin_panel._plist_path,
+         admin_panel._spawn_loop,
+         admin_panel.time) = _orig_ctl4
+
+    # --- _service_pid parses launchctl print output directly ---
+    _orig_run4 = admin_panel._run
+    try:
+        class _FakeCtl:
+            def __init__(self, rc, out):
+                self.returncode = rc
+                self.stdout = out
+                self.stderr = ""
+
+        sample = (' 1> com.user.email-agent = {\n'
+                  '                active count = 1\n'
+                  '                state = running\n'
+                  '                pid = 4242\n'
+                  '        }\n')
+        admin_panel._run = lambda cmd, timeout=30: _FakeCtl(0, sample)
+        check("_service_pid: parses managed pid",
+              admin_panel._service_pid() == 4242)
+        admin_panel._run = lambda cmd, timeout=30: _FakeCtl(0, "  state = running\n")
+        check("_service_pid: no pid line -> None",
+              admin_panel._service_pid() is None)
+        admin_panel._run = lambda cmd, timeout=30: _FakeCtl(113, "")
+        check("_service_pid: service not loaded -> None",
+              admin_panel._service_pid() is None)
+        admin_panel._run = lambda cmd, timeout=30: None
+        check("_service_pid: launchctl missing -> None",
+              admin_panel._service_pid() is None)
+    finally:
+        admin_panel._run = _orig_run4
+
     # --- write_flags: concurrent writers must not lose updates (_flags_lock) ---
     import threading as _th
     with tempfile.TemporaryDirectory() as tdW:
