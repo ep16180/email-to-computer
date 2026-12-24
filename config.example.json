@@ -15,6 +15,7 @@
   "opencode_args": [],
   "opencode_timeout": null,
   "opencode_auto_approve": true,
+  "terminal_timeout": 120,
   "max_messages_per_pass": 20,
   "max_send_attempts": 3,
   "log_file": null,

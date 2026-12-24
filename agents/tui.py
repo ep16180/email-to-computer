@@ -39,6 +39,11 @@ RED = "#cf222e"
 BLUE = "#0969da"
 BORDER = "#d0d7de"
 
+# set by dispatch per message before any reply renders: every footer states
+# which mode the reply comes from ("agent mode", "terminal mode",
+# "terminal mode (bare)") — single-threaded poll loop, no locking needed
+MODE_LABEL = "agent mode"
+
 TOOL_COLORS = {"bash": AMBER, "shell": AMBER, "write": GREEN, "edit": GREEN,
                "multiedit": GREEN, "read": BLUE, "webfetch": BLUE,
                "websearch": BLUE, "grep": BLUE, "glob": BLUE, "task": BLUE}
@@ -160,14 +165,14 @@ def rate_line(state):
 
 def _footer(state=None, extra=""):
     if state is not None:
-        base = (f"v{version.CURRENT_VERSION} · "
+        base = (f"v{version.CURRENT_VERSION} [{MODE_LABEL}] · "
                 f"tokens {state.tokens_in:,} in / {state.tokens_out:,} out · "
                 f"steps {state.steps} · cost ${state.cost:.3f}")
         rates = rate_line(state)
         if rates:
             base += " · " + rates
     else:
-        base = f"email-agent v{version.CURRENT_VERSION}"
+        base = f"email-agent v{version.CURRENT_VERSION} [{MODE_LABEL}]"
     reminder = version.reminder_short()
     if reminder:
         base += " · " + reminder
@@ -295,16 +300,27 @@ def render_summary(state, answer, status="done", subject=None):
     return "\n".join(plain), _page(header, panels, _footer(state, status))
 
 
+def _mode_text(info):
+    """'/status' mode line: agent vs terminal (and the interception flavor)."""
+    info = info or {}
+    if info.get("terminal"):
+        return ("terminal (bare -nc)" if info.get("terminal_bare")
+                else "terminal (non-strict)")
+    return "agent"
+
+
 def render_status(state, info=None):
     info = info or {}
     if state is None:
-        lines = [f"session: {info.get('session_id') or '(none recorded)'}",
+        lines = [f"mode:      {_mode_text(info)}",
+                 f"session: {info.get('session_id') or '(none recorded)'}",
                  f"subject: {info.get('title') or '(unknown)'}",
                  "no run recorded for this thread (state is per daemon uptime)"]
         return _plain_block("status", lines), _page(
             _header(None, "status", subject=info.get("title")),
             [(_pre("\n".join(lines), BODY_FG), BORDER)], _footer())
     lines = [
+        f"mode:      {_mode_text(info)}",
         f"backend:   {state.backend}",
         f"session:   {state.session_id}",
         f"status:    {state.status}",
@@ -406,6 +422,7 @@ def render_help(unknown=None):
         "/new              detach this thread; next email starts a fresh session",
         "/agents [n|now]   list agents / current; n switches this thread's agent (alias /agent)",
         "/models [n|now]   list models / current; n switches this thread's model (alias /model)",
+        "/terminal [enter|exit|status]  run thread messages as shell commands (-nc: bare)",
         "/help             this help",
         "",
         "Chain: command lines first, your request below — e.g.",
@@ -615,6 +632,87 @@ def render_new(old, fresh):
         [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())
 
 
+# ---------- terminal mode ----------
+
+_TERM_INTERCEPT_FLAVOR = {
+    True: ("bare (-nc): only /terminal and /stop stay intercepted — every "
+           "other line, /commands included, goes to the shell"),
+    False: ("non-strict: daemon commands (/status, /help, ...) keep working; "
+            "everything else goes to the shell"),
+}
+
+
+def render_terminal_status(on, bare):
+    if on:
+        lines = ["mode: TERMINAL",
+                 f"interception: {_TERM_INTERCEPT_FLAVOR[bool(bare)]}",
+                 "",
+                 "every other message in this thread is executed directly in",
+                 "the shell — no AI in the loop — and the output is replied here.",
+                 "",
+                 "switch: /terminal (non-strict)  ·  /terminal -nc (bare)",
+                 "leave:  /terminal exit"]
+    else:
+        lines = ["mode: AGENT",
+                 "",
+                 "messages in this thread go to the AI agent.",
+                 "enter terminal mode: /terminal (non-strict) or /terminal -nc (bare)"]
+    return _plain_block("terminal mode", lines), _page(
+        _header(None, "terminal mode"),
+        [(_pre("\n".join(lines), BODY_FG), BORDER)], _footer())
+
+
+def render_terminal_enter(bare, timeout_s):
+    lines = [
+        "TERMINAL MODE ON",
+        "",
+        f"interception: {_TERM_INTERCEPT_FLAVOR[bool(bare)]}",
+        "",
+        "from now on every message in this thread is executed directly in a",
+        "shell — no AI in the loop — and the output + exit code is replied here.",
+        "",
+        "- fresh /bin/bash shell per message, in the agent workspace",
+        "- cd does NOT persist between messages",
+        "- output (stdout+stderr merged) capped at 64 KB",
+        f"- commands killed after {timeout_s}s (whole process group)",
+        "",
+        "leave: /terminal exit   ·   mode: /terminal status",
+    ]
+    return _plain_block("terminal mode on", lines), _page(
+        _header(None, "terminal mode on"),
+        [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())
+
+
+def render_terminal_exit():
+    lines = ["TERMINAL MODE OFF", "",
+             "back to agent-assisted mode: messages in this thread go to the AI agent.",
+             "re-enter: /terminal (non-strict) or /terminal -nc (bare)"]
+    return _plain_block("terminal mode off", lines), _page(
+        _header(None, "terminal mode off"),
+        [(_pre("\n".join(lines), BODY_FG), GREEN)], _footer())
+
+
+def render_terminal(command, output, exit_code, timed_out, stopped, truncated):
+    lines = ["$ " + str(command)]
+    if output:
+        lines.append("")
+        lines.append(str(output).rstrip("\n"))
+    lines.append("")
+    if timed_out:
+        lines.append("killed:  timeout (whole process group)")
+    elif stopped:
+        lines.append("killed:  stop requested")
+    else:
+        lines.append(f"exit:    {exit_code}")
+    if truncated:
+        lines.append("note:    output truncated (head+tail kept)")
+    lines += ["", "TERMINAL MODE — /terminal exit returns to agent mode"]
+    ok = not timed_out and not stopped and exit_code == 0
+    return _plain_block("terminal", lines), _page(
+        _header(None, "terminal"),
+        [(_pre("\n".join(lines), BODY_FG), GREEN if ok else RED)], _footer())
+
+
 # ---------- plain-text helpers ----------
 
 def _plain_header(state, status_word):
@@ -625,14 +723,14 @@ def _plain_header(state, status_word):
 
 def _plain_footer(state):
     if state is not None:
-        base = (f"-- v{version.CURRENT_VERSION} · "
+        base = (f"-- v{version.CURRENT_VERSION} [{MODE_LABEL}] · "
                 f"tokens {state.tokens_in:,} in / {state.tokens_out:,} out · "
                 f"steps {state.steps} · cost ${state.cost:.3f}")
         rates = rate_line(state)
         if rates:
             base += " · " + rates
     else:
-        base = f"-- email-agent v{version.CURRENT_VERSION}"
+        base = f"-- email-agent v{version.CURRENT_VERSION} [{MODE_LABEL}]"
     reminder = version.reminder_short()
     if reminder:
         base += " · " + reminder

@@ -122,6 +122,7 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `opencode_args` | `[]` | Extra CLI args appended to every `opencode run` invocation. |
 | `opencode_timeout` | `null` | Seconds before a stuck opencode run is killed. Defaults to `qwen_timeout`. |
 | `opencode_auto_approve` | `true` | Pass `--auto` to opencode: auto-approve permissions not explicitly denied. See [Security](#security). |
+| `terminal_timeout` | `120` | Seconds a `/terminal`-mode command may run before the whole process group is killed. |
 | `log_file` | `null` | Optional additional log file (stderr is always logged). |
 | `progress_updates` | `"off"` | `"off"` \| `"tools"` \| `"all"` \| `"live"` — `tools`/`all` email batched TUI-style digests during a run; `live` emails every event individually. |
 | `progress_batch_events` | `5` | Digest flush threshold: buffered events. |
@@ -216,6 +217,7 @@ URL-scheme change.
 | `/new` | detach this thread; next email starts a fresh session |
 | `/agents [n]` (alias `/agent`) | list available agents (switchable primary modes + subagents, current marked); `/agents now` reports the current active agent, `/agents n` switches this thread's agent, `/agents default` resets |
 | `/models [n]` (alias `/model`) | list all available models (current marked); `/models now` reports the current active model, `/models n` switches this thread's model, `/models default` resets |
+| `/terminal [enter\|exit\|status] [-nc]` | terminal mode: every message in this thread runs **directly as a shell command** (no AI in the loop); `-nc` = bare interception (only `/terminal` + `/stop` stay commands) |
 | `/help` | the command list |
 
 Commands are answered locally — no agent run, no quota. The daemon processes one message at
@@ -281,6 +283,29 @@ stored in the thread's `sessions.json` entry and passed to each run as `--agent`
 `--model` (the model override also beats `opencode_model` in config). They survive `/new`
 and `/resume` in the same thread and are dropped when the thread mapping is deleted. Both
 commands list only with the opencode backend.
+
+**Terminal mode.** `/terminal` (or `/terminal enter`, `/terminal enter -yc`) switches the
+thread to terminal mode: every subsequent message is executed **directly in the shell — no
+AI in the loop** — and the reply is the raw output with the exit code. Two interception
+flavors:
+- **non-strict** (the default, also `/terminal enter -yc`): daemon commands (`/status`,
+  `/help`, …) keep working; everything else goes to the shell.
+- **bare** (`/terminal -nc`, `/terminal enter -nc`): only `/terminal` and `/stop` stay
+  intercepted; every other line — `/commands` included — is shell input, so `/usr/bin/env`
+  and friends work like in a real terminal.
+
+`/terminal status` reports the current mode; `/terminal exit` returns to agent-assisted
+mode. Chaining works as usual: `/terminal enter` + a command in one email enters *and*
+runs it. Every reply states the mode in its footer (`[agent mode]`, `[terminal mode]`,
+`[terminal mode (bare)]`), and `/status` shows it too.
+
+Details: each message gets a **fresh** `/bin/bash` shell in the agent workspace
+(`agent_cwd`) — `cd` does not persist between messages; stdout+stderr are merged and
+capped at 64 KB (head+tail kept); commands are killed after `terminal_timeout` seconds
+(default 120) — the whole process group, children included. A trailing signature
+(`signature_suffix`) is stripped from terminal bodies; attachments are ignored in
+terminal mode. Terminal mode works on either backend and survives `/new` in the thread
+(it is dropped when the thread mapping is deleted, e.g. by `/delete`).
 
 Run state (`/status`, `/tail`, digests) is in-memory: rebuilt per run, lost on daemon
 restart — the mailbox stays the source of truth.
@@ -381,6 +406,10 @@ On Linux headless servers, user services survive logout if lingering is enabled:
 
 - **The allowlist is the only gate.** Anyone you list in `allowed_senders` can make your
   machine run an agent. List only yourself.
+- **Terminal mode is the allowlisted sender's shell.** `/terminal` turns the thread into a
+  remote console: the sender can run any command your user account can, with no AI filter
+  in between — the same trust level as the agent backends' `--auto` defaults, reachable
+  without prompting the agent. Only `/terminal exit` (or a deleted thread mapping) ends it.
 - **Write isolation is a deliberate choice.** With qwen's default `bypass_permissions` — or
   opencode's default `opencode_auto_approve: true` (`--auto`) — the agent can do anything
   your user account can; `agent_cwd` is a convention, **not a sandbox** (the daemon logs a

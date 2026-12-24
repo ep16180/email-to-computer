@@ -879,7 +879,8 @@ check("summary has token footer", "tokens" in plain_s and "tokens" in html_s)
 check("summary plain is ascii-ish", all(
     not any(ch in line for ch in "┌│└●✔✖❝") for line in plain_s.splitlines()))
 check("header box art in html only", "┌" in html_s)
-check("plain summary lines bounded", all(len(line) <= 100 for line in plain_s.splitlines()),
+check("plain summary lines bounded", all(len(line) <= 120 for line in plain_s.splitlines()),
+      # 120: the mode badge in the footer ("[agent mode]") adds ~13 chars
       str([len(l) for l in plain_s.splitlines()]))
 
 plain_d, html_d = tui_mod.render_digest(
@@ -3073,6 +3074,315 @@ core_gmail.send_reply = orig_send_meta
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog_meta, orig_ap_meta
 cmd_mod._agent_listing_cache.clear()
 cmd_mod._model_listing_cache.clear()
+
+# ---------- terminal mode (/terminal) ----------
+print("[terminal mode]")
+import threading
+from agents import terminal as terminal_mod
+
+# unit: run_command — fresh shell, merged streams, exit codes, kills, cap
+with tempfile.TemporaryDirectory() as tdT:
+    out, code, to, st, tr = terminal_mod.run_command("echo term-hello", cwd=tdT)
+    check("run_command echo",
+          out.strip() == "term-hello" and code == 0 and not to and not st and not tr,
+          repr((out, code)))
+    out, code, *_ = terminal_mod.run_command("echo o-line; echo e-line >&2", cwd=tdT)
+    check("run_command merges stderr into output",
+          "o-line" in out and "e-line" in out, repr(out))
+    out, code, *_ = terminal_mod.run_command("exit 3", cwd=tdT)
+    check("run_command reports exit code", code == 3, str(code))
+    t0 = time.time()
+    out, code, to, st, tr = terminal_mod.run_command("sleep 5", cwd=tdT, timeout=1)
+    check("run_command timeout kills",
+          to and not st and time.time() - t0 < 4.5, f"{to} {time.time() - t0:.1f}s")
+    ev = threading.Event()
+    ev.set()
+    out, code, to, st, tr = terminal_mod.run_command("sleep 5", cwd=tdT,
+                                                     stop_event=ev)
+    check("run_command stop_event kills", st and not to, f"{to} {st}")
+    # the killed command's background child dies with the process group
+    out, code, to, st, tr = terminal_mod.run_command(
+        "sleep 25 & echo BG-MARK; sleep 25", cwd=tdT, timeout=1)
+    check("run_command group kill on timeout", to and "BG-MARK" in out,
+          f"{to} {out[:80]!r}")
+    time.sleep(0.5)
+    orphan = subprocess.run(["pgrep", "-f", "sleep 25"],
+                            capture_output=True, text=True).stdout.strip()
+    check("run_command orphans killed", orphan == "", repr(orphan[:120]))
+    text, trunc = terminal_mod.cap_output("x" * 5000, limit=1000)
+    check("cap_output head+tail",
+          trunc and len(text) < 5000 and text.startswith("x")
+          and text.endswith("x") and "truncated" in text, str(len(text)))
+    text, trunc = terminal_mod.cap_output("short", limit=1000)
+    check("cap_output keeps small text", not trunc and text == "short", repr(text))
+
+# dispatch-level: send capture + hermetic stores (same pattern as command tests)
+term_sends = []
+def capture_send_term(svc, to, subject, body, thread_id, irt, refs, **kw):
+    term_sends.append(body)
+    return {"id": "s"}
+orig_send_t = core_gmail.send_reply
+core_gmail.send_reply = capture_send_term
+orig_prog_t, orig_ap_t = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
+orig_label_t = tui_mod.MODE_LABEL
+orig_sig_t = dispatch.SIGNATURE_SUFFIX
+# the dev machine has no ~/email-agent-workspace: terminal commands run in the
+# test tempdir instead (AGENT_CWD is read per call in terminal.run_command)
+
+class TermBackend:
+    name = "opencode"
+    timeout = 5
+    supports_approvals = False
+    RAN = []
+    SESSIONS = []
+    @staticmethod
+    def new_session_id():
+        return "ses_term_test"
+    @staticmethod
+    def list_sessions(limit=50):
+        return [dict(r) for r in TermBackend.SESSIONS]
+    @staticmethod
+    def run_agent(prompt, session_id, resume, attachments=(), on_event=None,
+                  title=None, stop_event=None, session_out=None, agent=None,
+                  model=None):
+        TermBackend.RAN.append({"prompt": prompt, "session_id": session_id})
+        return "TERM AGENT ANSWER"
+
+term_seq = [0]
+def run_term_cmd(body, thread, ts, backend=None):
+    term_sends.clear()
+    term_seq[0] += 1
+    mid = f"m-term{term_seq[0]}"
+    svcT = FakeSvcCmd()
+    svcT.u.msgs.raws[mid] = cmd_msg_raw(body)
+    svcT.u.msgs.threads[mid] = thread
+    dispatch.handle_message(svcT, {"id": mid}, LABELS, ts, backend or TermBackend)
+    return list(term_sends)
+
+with tempfile.TemporaryDirectory() as tdTC:
+    orig_pfT, orig_sfT = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
+    core_pending.PENDING_FILE = Path(tdTC) / "pending.json"
+    core_sessions.SESSIONS_FILE = Path(tdTC) / "sessions.json"
+    orig_cwd_t = terminal_mod.AGENT_CWD
+    terminal_mod.AGENT_CWD = Path(tdTC) / "cwd"
+    terminal_mod.AGENT_CWD.mkdir()
+    try:
+        tsT = {}
+        # status works in agent mode and creates nothing
+        r = run_term_cmd("/terminal status", "t-T", tsT)
+        check("terminal status (agent mode)",
+              len(r) == 1 and "mode: AGENT" in r[0], str(r)[:200])
+        check("terminal status creates no mapping", tsT == {}, str(tsT))
+
+        # enter (non-strict default)
+        r = run_term_cmd("/terminal", "t-T", tsT)
+        check("terminal enter banner",
+              len(r) == 1 and "TERMINAL MODE ON" in r[0] and "non-strict" in r[0],
+              str(r)[:200])
+        ent = core_sessions.session_info(tsT.get("t-T", {}))
+        check("terminal flag persisted",
+              ent.get("terminal") is True and not ent.get("terminal_bare")
+              and ent.get("session_id") == "ses_term_test", str(ent))
+        r = run_term_cmd("/terminal", "t-T", tsT)
+        check("terminal re-enter notices",
+              len(r) == 1 and "already in terminal mode" in r[0], str(r)[:200])
+
+        # non-strict: plain messages run as shell commands; commands intercepted
+        r = run_term_cmd("echo term-yc-run", "t-T", tsT)
+        check("terminal yc runs shell command",
+              len(r) == 1 and "term-yc-run" in r[0] and "exit:    0" in r[0]
+              and "[terminal mode]" in r[0], str(r)[:250])
+        check("terminal command never invoked the backend",
+              TermBackend.RAN == [], str(TermBackend.RAN))
+        check("terminal flag survives the run",
+              core_sessions.session_info(tsT["t-T"]).get("terminal") is True)
+        r = run_term_cmd("/status", "t-T", tsT)
+        check("terminal yc intercepts /status",
+              len(r) == 1 and "exit:" not in r[0] and "mode:" in r[0]
+              and "terminal" in r[0], str(r)[:250])
+        r = run_term_cmd("/terminal status", "t-T", tsT)
+        check("terminal status reports mode",
+              len(r) == 1 and "mode: TERMINAL" in r[0] and "non-strict" in r[0],
+              str(r)[:200])
+
+        # /new keeps terminal mode; commands still work inside it
+        r = run_term_cmd("/new", "t-T", tsT)
+        check("/new works in terminal mode",
+              len(r) == 1 and "new session" in r[0].lower(), str(r)[:200])
+        check("terminal flag survives /new",
+              core_sessions.session_info(tsT["t-T"]).get("terminal") is True)
+        r = run_term_cmd("echo after-new", "t-T", tsT)
+        check("terminal still active after /new",
+              len(r) == 1 and "after-new" in r[0], str(r)[:200])
+
+        # signature stripped from terminal bodies
+        dispatch.SIGNATURE_SUFFIX = ["Sincerely,", "Term Signer"]
+        try:
+            r = run_term_cmd("echo sig-clean\n\nSincerely,\nTerm Signer",
+                             "t-T", tsT)
+            check("terminal strips trailing signature",
+                  len(r) == 1 and "sig-clean" in r[0] and "Sincerely" not in r[0],
+                  str(r)[:250])
+        finally:
+            dispatch.SIGNATURE_SUFFIX = orig_sig_t
+
+        # exit
+        r = run_term_cmd("/terminal exit", "t-T", tsT)
+        check("terminal exit banner",
+              len(r) == 1 and "TERMINAL MODE OFF" in r[0], str(r)[:200])
+        check("terminal exit clears flags",
+              "terminal" not in tsT["t-T"] and "terminal_bare" not in tsT["t-T"],
+              str(tsT["t-T"]))
+        r = run_term_cmd("/terminal exit", "t-T", tsT)
+        check("terminal exit when off",
+              len(r) == 1 and "already in agent mode" in r[0], str(r)[:200])
+        r = run_term_cmd("echo back-to-agent", "t-T", tsT)
+        check("agent flow after exit",
+              len(r) == 1 and "[agent mode]" in r[0]
+              and "TERM AGENT ANSWER" in r[0]
+              and TermBackend.RAN and "back-to-agent" in TermBackend.RAN[-1]["prompt"],
+              str(r)[:250])
+
+        # bare mode (-nc)
+        r = run_term_cmd("/terminal -nc", "t-T2", tsT)
+        check("terminal -nc enter banner",
+              len(r) == 1 and "TERMINAL MODE ON" in r[0] and "bare" in r[0],
+              str(r)[:200])
+        check("terminal -nc flag persisted",
+              core_sessions.session_info(tsT.get("t-T2", {})).get("terminal_bare")
+              is True, str(tsT.get("t-T2")))
+        r = run_term_cmd("echo term-nc-run", "t-T2", tsT)
+        check("terminal bare runs plain command",
+              len(r) == 1 and "term-nc-run" in r[0]
+              and "[terminal mode (bare)]" in r[0], str(r)[:250])
+        r = run_term_cmd("/status", "t-T2", tsT)
+        check("terminal bare sends /status to the shell",
+              len(r) == 1 and "exit:" in r[0] and "backend:" not in r[0],
+              str(r)[:250])
+        r = run_term_cmd("/terminal status", "t-T2", tsT)
+        check("terminal bare /terminal status intercepted",
+              len(r) == 1 and "mode: TERMINAL" in r[0] and "bare" in r[0],
+              str(r)[:200])
+        r = run_term_cmd("/stop", "t-T2", tsT)
+        check("terminal bare /stop intercepted",
+              len(r) == 1 and "exit:" not in r[0], str(r)[:200])
+        # switching flavors in place
+        r = run_term_cmd("/terminal enter -yc", "t-T2", tsT)
+        check("terminal switches bare -> non-strict",
+              len(r) == 1 and "TERMINAL MODE ON" in r[0]
+              and not core_sessions.session_info(tsT["t-T2"]).get("terminal_bare"),
+              str(r)[:200])
+
+        # usage / unknown targets
+        r = run_term_cmd("/terminal bogus", "t-T4", tsT)
+        check("terminal unknown target",
+              len(r) == 1 and "unknown target" in r[0], str(r)[:200])
+        r = run_term_cmd("/terminal -x", "t-T4", tsT)
+        check("terminal unknown flag usage",
+              len(r) == 1 and "usage" in r[0], str(r)[:200])
+        r = run_term_cmd("/terminal enter extra", "t-T4", tsT)
+        check("terminal two words usage",
+              len(r) == 1 and "usage" in r[0], str(r)[:200])
+        r = run_term_cmd("/terminal -nc -yc", "t-T4", tsT)
+        check("terminal conflicting flags usage",
+              len(r) == 1 and "usage" in r[0], str(r)[:200])
+        check("usage rejections create no mappings",
+              "t-T4" not in tsT, str(tsT.get("t-T4")))
+
+        # chained enter + command in one email
+        r = run_term_cmd("/terminal enter\necho term-chained", "t-T3", tsT)
+        check("chained terminal enter + command",
+              len(r) == 2 and "TERMINAL MODE ON" in r[0]
+              and "term-chained" in r[1] and "exit:" in r[1], str(r)[:250])
+        # chained exit + command: after exit the remainder is agent work
+        TermBackend.RAN = []
+        r = run_term_cmd("/terminal exit\nask the agent", "t-T3", tsT)
+        check("chained terminal exit + agent request",
+              len(r) == 2 and "TERMINAL MODE OFF" in r[0]
+              and "TERM AGENT ANSWER" in r[1] and TermBackend.RAN
+              and "ask the agent" in TermBackend.RAN[-1]["prompt"],
+              str(r)[:250])
+
+        # timeout + non-zero exit + truncation in replies (threads must be in
+        # terminal mode — enter first, the banner replies are discarded)
+        orig_to_t = terminal_mod.TIMEOUT
+        terminal_mod.TIMEOUT = 1
+        try:
+            run_term_cmd("/terminal", "t-T5", tsT)
+            r = run_term_cmd("sleep 5", "t-T5", tsT)
+            check("terminal timeout reported",
+                  len(r) == 1 and "timeout" in r[0] and "killed" in r[0],
+                  str(r)[:250])
+        finally:
+            terminal_mod.TIMEOUT = orig_to_t
+        run_term_cmd("/terminal", "t-T6", tsT)
+        r = run_term_cmd("exit 7", "t-T6", tsT)
+        check("terminal non-zero exit reported",
+              len(r) == 1 and "exit:    7" in r[0], str(r)[:250])
+        run_term_cmd("/terminal", "t-T7", tsT)
+        r = run_term_cmd("seq 1 20000", "t-T7", tsT)
+        check("terminal output truncated",
+              len(r) == 1 and "truncated" in r[0], str(r)[:250])
+
+        # /resume -s implicit request bypasses terminal mode (it is agent work)
+        TermBackend.SESSIONS = [{"id": "ses_term_res", "title": "T",
+                                 "updated": 0, "directory": "/d"}]
+        tsTR = {}
+        run_term_cmd("/terminal", "t-TR", tsTR)
+        r = run_term_cmd("/resume ses_term_res -s", "t-TR", tsTR)
+        check("implicit request bypasses terminal mode",
+              any("TERM AGENT ANSWER" in x for x in r)
+              and not any("exit:" in x for x in r), str(r)[:250])
+
+        # terminal mode works on the qwen backend too — and never runs it
+        orig_runq_t = qwen.run_qwen
+        def boom_qwen(*a, **k):
+            raise AssertionError("qwen must not run in terminal mode")
+        qwen.run_qwen = boom_qwen
+        try:
+            tsTQ = {}
+            r = run_term_cmd("/terminal", "t-TQ", tsTQ, backend=qwen)
+            check("terminal works on qwen backend",
+                  len(r) == 1 and "TERMINAL MODE ON" in r[0], str(r)[:200])
+            r = run_term_cmd("echo qwen-term", "t-TQ", tsTQ, backend=qwen)
+            check("qwen-thread terminal command runs",
+                  len(r) == 1 and "qwen-term" in r[0] and "exit:" in r[0],
+                  str(r)[:250])
+        finally:
+            qwen.run_qwen = orig_runq_t
+
+        # renderer units
+        p_st, h_st = tui_mod.render_terminal_status(True, True)
+        check("terminal status renderers",
+              "mode: TERMINAL" in p_st and "bare" in p_st and "<pre" in h_st,
+              p_st[:200])
+        p_en, h_en = tui_mod.render_terminal_enter(False, 120)
+        check("terminal enter renderer",
+              "TERMINAL MODE ON" in p_en and "non-strict" in p_en
+              and "120s" in p_en and "<pre" in h_en, p_en[:250])
+        p_ex, _ = tui_mod.render_terminal_exit()
+        check("terminal exit renderer", "TERMINAL MODE OFF" in p_ex, p_ex[:150])
+        p_out, h_out = tui_mod.render_terminal("echo hi", "hi", 0, False,
+                                               False, False)
+        check("terminal output renderer",
+              "$ echo hi" in p_out and "hi" in p_out and "exit:    0" in p_out
+              and "<pre" in h_out, p_out[:250])
+        check("help lists /terminal", "/terminal" in tui_mod.render_help()[0])
+        check("status shows agent mode",
+              "mode:      agent" in tui_mod.render_status(
+                  None, {})[0], tui_mod.render_status(None, {})[0][:200])
+        check("status shows terminal mode",
+              "terminal (non-strict)" in tui_mod.render_status(
+                  None, {"terminal": True})[0]
+              and "terminal (bare -nc)" in tui_mod.render_status(
+                  None, {"terminal": True, "terminal_bare": True})[0])
+    finally:
+        core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfT, orig_sfT
+        terminal_mod.AGENT_CWD = orig_cwd_t
+core_gmail.send_reply = orig_send_t
+dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog_t, orig_ap_t
+tui_mod.MODE_LABEL = orig_label_t
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

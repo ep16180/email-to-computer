@@ -42,6 +42,8 @@ DEFAULTS = {
     "opencode_args": [],         # extra CLI args appended to every opencode run
     "opencode_timeout": None,    # agent-run timeout; defaults to qwen_timeout
     "opencode_auto_approve": True,  # pass --auto: auto-approve permissions not explicitly denied
+    "terminal_timeout": 120,     # seconds a /terminal-mode command may run;
+                                 # afterwards the whole process group is killed
     "max_messages_per_pass": 20,
     "max_send_attempts": 3,      # reply-send tries before the message is labeled failed
     "model": None,               # optional qwen -m override
@@ -121,6 +123,7 @@ APPROVAL_TOOLS = [str(t) for t in CFG["approval_tools"]]
 APPROVAL_TIMEOUT = int(CFG["approval_timeout"])
 OPENCODE_TIMEOUT = int(CFG["opencode_timeout"] or CFG["qwen_timeout"])
 OPENCODE_AUTO_APPROVE = _as_bool(CFG["opencode_auto_approve"])
+TERMINAL_TIMEOUT = int(CFG.get("terminal_timeout") or 120)
 UI_LABELS = _as_bool(CFG["ui_labels"])
 UI_DAEMON_ADDRESS = CFG.get("ui_daemon_address") or FROM_ADDRESS
 PROGRESS_BATCH_EVENTS = int(CFG["progress_batch_events"])

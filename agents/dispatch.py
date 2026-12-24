@@ -34,6 +34,12 @@ A backend module exposes:
 Event kinds passed to on_event: "text" (str), "tool" ({name, input}),
 "tool_result" ({name, output, exit, status}), "step" ({tokens, cost, reason}),
 "error" (str).
+
+Terminal mode: a thread whose sessions.json entry carries "terminal": true
+runs every non-command message directly in the shell (agents/terminal.py) —
+no backend, no AI in the loop; the reply is the raw output + exit code.
+Bare ("-nc") threads intercept only /terminal and /stop; every other
+"/"-line is shell input too.
 """
 import base64
 import logging
@@ -42,7 +48,7 @@ import subprocess
 from email import message_from_bytes
 from email.utils import parseaddr
 
-from agents import commands, progress, tui, ui
+from agents import commands, progress, terminal, tui, ui
 from agents.approvals import ApprovalsManager
 from core import gmail, parse, pending, runstate, sessions, version
 from core.config import (ALLOWED_SENDERS, APPROVAL_MODE, APPROVAL_TIMEOUT,
@@ -97,6 +103,89 @@ def _send_cached_reply(svc, entry):
         return False
 
 
+def _deliver_reply(svc, labels, msg_id, sender_addr, subject, thread_id,
+                   msg_id_header, references, plain, html_body, pending_store):
+    """Cache the reply, send it, mark processed. Send failures never lose the
+    reply: it is retried from the pending store on later passes."""
+    entry = {"msg_id": msg_id, "to": sender_addr, "subject": subject,
+             "reply": plain, "html": html_body, "thread_id": thread_id,
+             "in_reply_to": msg_id_header, "references": references,
+             "attempts": 1}
+    pending_store[msg_id] = entry
+    pending.save_pending(pending_store)
+
+    if _send_cached_reply(svc, entry):
+        log.info("replied to thread %s", thread_id)
+        # mark BEFORE deleting pending: if marking fails transiently, the next
+        # pass takes the retry path (cached reply, no agent re-run) instead of
+        # re-running the agent from scratch
+        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
+        pending.delete_pending(msg_id)
+    else:
+        log.warning("reply cached; will retry send (%d/%d attempts used)",
+                    entry["attempts"], MAX_SEND_ATTEMPTS)
+
+
+def _run_terminal(svc, labels, msg_id, sender_addr, subject, thread_id,
+                  msg_id_header, references, thread_sessions, body,
+                  pending_store):
+    """Terminal-mode reply path: run `body` as a shell command (no AI in the
+    loop) and reply with the raw output. Mirrors the agent flow's label,
+    runstate and pending/retry plumbing, minus the backend."""
+    # terminal bodies are commands, not prose: a trailing mail-client
+    # signature (config: signature_suffix) is noise, never part of the command
+    body = parse.strip_signature(body, SIGNATURE_SUFFIX)
+    if not body.strip():
+        plain, html_body = tui.render_plain_notice(
+            "terminal mode: nothing to run (the message held only a signature)")
+        _deliver_reply(svc, labels, msg_id, sender_addr, subject, thread_id,
+                       msg_id_header, references, plain, html_body,
+                       pending_store)
+        return
+    log.info("terminal command (thread %s): %s", thread_id,
+             " ".join(body.split())[:200])
+    info = sessions.session_info(thread_sessions.get(thread_id))
+    state = runstate.begin(thread_id, subject, info.get("session_id") or "",
+                           "terminal")
+    ui.apply_status(svc, labels, msg_id, "active",
+                    remove=[STATUS_LABELS["done"], STATUS_LABELS["error"],
+                            STATUS_LABELS["waiting"]])
+    try:
+        output, exit_code, timed_out, stopped, truncated = terminal.run_command(
+            body, stop_event=state.stop_requested)
+        if timed_out:
+            status = "timeout"
+        elif stopped:
+            status = "stopped"
+        elif exit_code == 0:
+            status = "done"
+        else:
+            status = "error"
+    except Exception as exc:
+        log.exception("terminal command failed to start")
+        output = f"[terminal error] {exc}"
+        exit_code, timed_out, stopped, truncated = None, False, False, False
+        status = "error"
+    runstate.finish(thread_id, status)
+    if thread_id in thread_sessions:
+        sessions.set_status(thread_sessions, thread_id, status)
+    ui.apply_status(svc, labels, msg_id, ui.end_status(status),
+                    remove=[STATUS_LABELS["active"], STATUS_LABELS["waiting"]])
+    try:
+        plain, html_body = tui.render_terminal(
+            body, output, exit_code, timed_out, stopped, truncated)
+        plain += ui.nav_footer_plain()
+        html_body += ui.nav_footer_html()
+    except Exception:
+        # a render bug must never wedge the queue: fall back to the raw output
+        log.exception("terminal render failed; replying with the raw output")
+        plain = (f"{output}\n\n-- email-agent v{version.CURRENT_VERSION} "
+                 f"[{tui.MODE_LABEL}] --")
+        html_body = None
+    _deliver_reply(svc, labels, msg_id, sender_addr, subject, thread_id,
+                   msg_id_header, references, plain, html_body, pending_store)
+
+
 def handle_message(svc, ref, labels, thread_sessions, backend):
     """labels: {label_name: label_id} from gmail.ensure_labels().
 
@@ -149,13 +238,33 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
     # is answered in order, and a non-command remainder falls through to the
     # agent flow below. Session mapping happens after the commands, so e.g.
     # "/resume 3" + a question runs the question in session 3.
+    #
+    # Terminal mode (thread entry "terminal": true) changes what the remainder
+    # is: a shell command, not an agent prompt. Bare ("-nc") threads intercept
+    # only /terminal and /stop — every other "/"-line is shell input too.
+    def _mode_label():
+        info = sessions.session_info(thread_sessions.get(thread_id))
+        if info.get("terminal"):
+            return ("terminal mode (bare)" if info.get("terminal_bare")
+                    else "terminal mode")
+        return "agent mode"
+
+    tui.MODE_LABEL = _mode_label()
+    implicit_agent = False
     cmd, cmd_args = parse.extract_command(body)
     if cmd:
         ctx = commands.CommandContext(svc, sender_addr, subject, thread_id,
                                       msg_id, msg_id_header, references,
                                       labels, thread_sessions, backend)
         while cmd:
+            info = sessions.session_info(thread_sessions.get(thread_id))
+            if (info.get("terminal") and info.get("terminal_bare")
+                    and cmd not in ("terminal", "stop")):
+                break  # bare mode: not a control command — the rest is shell input
             commands.respond(cmd, cmd_args, ctx)
+            # /terminal exit may have flipped the mode mid-chain: the next
+            # reply's badge must reflect the CURRENT mode
+            tui.MODE_LABEL = _mode_label()
             body = parse.command_remainder(body)
             # a mail-client footer below the request is noise for chained
             # commands (config: signature_suffix + the RFC 3676 '--' rule);
@@ -164,13 +273,23 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
             cmd, cmd_args = parse.extract_command(body)
         if not body.strip() and ctx.implicit_request:
             # "/resume 3 -s" sugar: no explicit request in the email — run
-            # the implicit one the command asked for
+            # the implicit one the command asked for. Implicit requests are
+            # agent work by definition: they bypass terminal mode.
             body = ctx.implicit_request
+            implicit_agent = True
         if not body.strip():
             # pure command: answered, nothing left for the agent
             gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
             return
         # remainder becomes the request; fall through to the agent flow
+
+    info = sessions.session_info(thread_sessions.get(thread_id))
+    if info.get("terminal") and not implicit_agent:
+        # terminal mode: the body is a shell command, not an agent prompt
+        _run_terminal(svc, labels, msg_id, sender_addr, subject, thread_id,
+                      msg_id_header, references, thread_sessions, body,
+                      pending_store)
+        return
 
     if thread_id not in thread_sessions:
         thread_sessions[thread_id] = sessions.new_entry(backend.new_session_id(),
@@ -300,23 +419,9 @@ def handle_message(svc, ref, labels, thread_sessions, backend):
         # a render bug must never wedge the queue: an unmarked message would
         # be reprocessed forever, so fall back to the raw answer
         log.exception("summary render failed; replying with the raw answer")
-        plain = (f"{summary}\n\n-- email-agent v{version.CURRENT_VERSION} --")
+        plain = (f"{summary}\n\n-- email-agent v{version.CURRENT_VERSION} "
+                 f"[{tui.MODE_LABEL}] --")
         html_body = None
 
-    entry = {"msg_id": msg_id, "to": sender_addr, "subject": subject,
-             "reply": plain, "html": html_body, "thread_id": thread_id,
-             "in_reply_to": msg_id_header, "references": references,
-             "attempts": 1}
-    pending_store[msg_id] = entry
-    pending.save_pending(pending_store)
-
-    if _send_cached_reply(svc, entry):
-        log.info("replied to thread %s", thread_id)
-        # mark BEFORE deleting pending: if marking fails transiently, the next
-        # pass takes the retry path (cached reply, no agent re-run) instead of
-        # re-running the agent from scratch
-        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
-        pending.delete_pending(msg_id)
-    else:
-        log.warning("reply cached; will retry send (%d/%d attempts used)",
-                    entry["attempts"], MAX_SEND_ATTEMPTS)
+    _deliver_reply(svc, labels, msg_id, sender_addr, subject, thread_id,
+                   msg_id_header, references, plain, html_body, pending_store)

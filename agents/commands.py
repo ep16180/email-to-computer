@@ -1,6 +1,6 @@
 """Reply commands: /status /sessions /open <n> /tail [n] /stop /opencode
-/resume <n|id> /delete <n|id> /agents [n|now] /models [n|now] /new /help
-(/agent and /model are aliases of /agents and /models).
+/resume <n|id> /delete <n|id> /agents [n|now] /models [n|now] /terminal
+/new /help (/agent and /model are aliases of /agents and /models).
 
 Commands are answered locally by the daemon — no agent run, no quota. They
 are handled by the main poll loop, so while a run is executing a command
@@ -15,7 +15,7 @@ import logging
 import time
 import uuid
 
-from agents import tui, ui
+from agents import terminal, tui, ui
 from core import gmail, runstate, sessions
 
 log = logging.getLogger("email-agent")
@@ -410,6 +410,54 @@ def _models(ctx, args):
         f"thread {ctx.thread_id} model set: {target}")
 
 
+def _terminal(ctx, args):
+    """/terminal [enter|exit|status] [-nc|-yc] — shell-command mode for this thread.
+
+    Terminal mode: every message below is executed directly in the shell (no
+    AI in the loop). Non-strict (default, -yc): daemon commands keep working.
+    Bare (-nc): only /terminal and /stop stay intercepted. The flag lives in
+    the thread's sessions.json entry; dispatch.py acts on it.
+    """
+    flags = [a for a in args if a.startswith("-")]
+    words = [a for a in args if not a.startswith("-")]
+    unknown = [f for f in flags if f not in ("-nc", "-yc")]
+    if unknown or ("-nc" in flags and "-yc" in flags) or len(words) > 1:
+        return tui.render_plain_notice(
+            "usage: /terminal [enter|exit|status] [-nc|-yc]  "
+            "(-nc: bare interception — only /terminal and /stop stay commands)")
+    bare = "-nc" in flags
+    verb = words[0].lower() if words else "enter"
+    if verb not in ("enter", "exit", "status"):
+        return tui.render_plain_notice(
+            f"unknown target {words[0]!r} — usage: "
+            "/terminal [enter|exit|status] [-nc|-yc]")
+    info = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
+    on = bool(info.get("terminal"))
+    if verb == "status":
+        return tui.render_terminal_status(on, bool(info.get("terminal_bare")))
+    if verb == "exit":
+        if not on:
+            return tui.render_plain_notice("this thread is already in agent mode")
+        info.pop("terminal", None)
+        info.pop("terminal_bare", None)
+        info["updated"] = time.time()
+        return _commit_attach(
+            ctx, info, lambda: tui.render_terminal_exit(),
+            f"thread {ctx.thread_id} terminal mode off")
+    if on and bool(info.get("terminal_bare")) == bare:
+        return tui.render_plain_notice(
+            f"already in terminal mode ({'bare (-nc)' if bare else 'non-strict'}) — "
+            "/terminal exit to leave, or the other flag to switch")
+    entry = _pref_entry(ctx)
+    entry["terminal"] = True
+    entry["terminal_bare"] = bare
+    entry["updated"] = time.time()
+    return _commit_attach(
+        ctx, entry, lambda: tui.render_terminal_enter(bare, terminal.TIMEOUT),
+        f"thread {ctx.thread_id} terminal mode on "
+        f"({'bare' if bare else 'non-strict'})")
+
+
 def _delete(ctx, args):
     """/delete <n|ses_…> — permanently delete an opencode session."""
     lister = getattr(ctx.backend, "list_sessions", None) if ctx.backend else None
@@ -531,7 +579,7 @@ _COMMANDS = {"status": _status, "sessions": _sessions, "open": _open,
              "opencode": _opencode, "oc": _opencode,
              "resume": _resume, "delete": _delete, "new": _new,
              "agents": _agents, "agent": _agents,
-             "models": _models, "model": _models}
+             "models": _models, "model": _models, "terminal": _terminal}
 
 
 def respond(cmd, args, ctx):
