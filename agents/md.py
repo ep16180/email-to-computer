@@ -7,6 +7,16 @@ This converts the common Markdown subset to styled HTML fragments:
   fenced code blocks, ATX headings, horizontal rules, blockquotes,
   -/*/+/1. lists, **bold**, *italic*, `code`, [text](url) links.
 
+Two special fences enrich the reply (agent-authored rich output):
+
+  ```email-html    raw HTML, rebuilt through core.sanitize (allowlist only —
+                   scripts, event handlers, javascript: URLs, <style> and
+                   friends can never survive)
+  ```email-image   one workspace-relative image path per line; dispatch
+                   validates each path and attaches it to the reply as an
+                   inline CID image (png/jpeg/gif/webp only), referenced
+                   here as <img src="cid:...">
+
 Gmail constraints honoured: every style is inline (no <style>, no classes),
 only long-supported tags (div/span/pre/b/i/a), and ALL input is HTML-escaped
 before any markup is generated — raw HTML in agent output can never inject.
@@ -14,6 +24,8 @@ Links are restricted to http/https/mailto (javascript: is dropped).
 """
 import html as _html
 import re
+
+from core import sanitize
 
 MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace"
 BODY_FG = "#1f2328"
@@ -23,7 +35,52 @@ CODE_BG = "#f0f2f5"
 BORDER = "#d0d7de"
 
 _HEAD_SIZES = {1: 16, 2: 15, 3: 14, 4: 13, 5: 13, 6: 13}
-_FENCE_RE = re.compile(r"^\s{0,3}(```|~~~)")
+# group(1) = the fence's info string (`` ` ``language tag after the marker)
+_FENCE_RE = re.compile(r"^\s{0,3}(?:```|~~~)[ \t]*([A-Za-z0-9_+-]*)")
+_MAX_IMAGES_PER_FENCE = 8
+
+_CID_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def normalize_image_ref(line):
+    """Canonical form of one ```email-image fence line (shared with
+    dispatch so both sides agree on what a reference is)."""
+    ref = str(line or "").strip()
+    while ref.startswith("./"):
+        ref = ref[2:]
+    return ref[:300]
+
+
+def extract_images(text, limit=32):
+    """Ordered, de-duplicated image refs from ```email-image fences."""
+    refs, seen = [], set()
+    in_fence, info, buf = False, "", []
+
+    def take(lines):
+        for ln in lines:
+            ref = normalize_image_ref(ln)
+            if not ref or ref.startswith("#") or ref in seen:
+                continue
+            seen.add(ref)
+            refs.append(ref)
+            if len(refs) >= limit:
+                return
+
+    for line in str(text or "").splitlines():
+        m = _FENCE_RE.match(line)
+        if in_fence:
+            if m:
+                if info == "email-image":
+                    take(buf)
+                in_fence, info, buf = False, "", []
+            else:
+                buf.append(line)
+            continue
+        if m:
+            in_fence, info, buf = True, (m.group(1) or "").lower(), []
+    if in_fence and info == "email-image":
+        take(buf)
+    return refs
 _HEAD_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
 _HR_RE = re.compile(r"^\s{0,3}([-*_])\s*(\1\s*){2,}$")
 _UL_RE = re.compile(r"^(\s*)([-*+])\s+(.*)$")
@@ -84,8 +141,14 @@ def _inline(escaped):
     return s
 
 
-def render_markdown(text):
-    """Return a Gmail-safe HTML fragment for Markdown source text."""
+def render_markdown(text, image_infos=None, image_notes=None):
+    """Return a Gmail-safe HTML fragment for Markdown source text.
+
+    image_infos:    {ref: cid} — refs dispatch validated and will attach as
+                    inline CID images; rendered as <img src="cid:...">
+    image_notes:    {ref: reason} — refs dispatch rejected; rendered as a
+                    muted note explaining why the image is not attached
+    """
     # NUL is the placeholder sentinel for _inline: strip literal NULs from the
     # input so they can never collide with (or index past) the slot table
     text = str(text or "").replace("\t", "    ").replace("\x00", "")
@@ -93,8 +156,60 @@ def render_markdown(text):
     out = []
     para = []       # pending paragraph lines
     fence = []      # pending fenced-code lines
+    fence_info = ""  # info string of the fence being collected
     in_fence = False
     list_open = False
+
+    def render_image_fence(image_lines):
+        shown = 0
+        for ln in image_lines:
+            ref = normalize_image_ref(ln)
+            if not ref or ref.startswith("#"):
+                continue
+            shown += 1
+            if shown > _MAX_IMAGES_PER_FENCE:
+                out.append(f'<div style="margin:6px 0;color:{MUTED};'
+                           f'font-size:12px;">… more images omitted</div>')
+                break
+            cid = (image_infos or {}).get(ref)
+            base = _e(ref.rsplit("/", 1)[-1] or ref)
+            if cid:
+                cid = _CID_SAFE_RE.sub("_", str(cid))[:80]
+                out.append(
+                    '<div style="margin:8px 0;">'
+                    f'<img src="cid:{cid}" alt="{base}" '
+                    f'style="max-width:100%;height:auto;border:1px solid '
+                    f'{BORDER};border-radius:6px;">'
+                    f'<div style="color:{MUTED};font-size:11px;'
+                    f'margin-top:2px;">{base}</div>'
+                    '</div>')
+            else:
+                reason = (image_notes or {}).get(ref) or "not attached"
+                out.append(f'<div style="margin:6px 0;color:{MUTED};'
+                           f'font-size:12px;">[image not attached: {base} — '
+                           f'{_e(reason)}]</div>')
+
+    def render_special_fence(info, fence_lines):
+        if info == "email-html":
+            frag = sanitize.sanitize_html("\n".join(fence_lines))
+            if frag.strip():
+                out.append(f'<div style="margin:0 0 8px 0;">{frag}</div>')
+            else:
+                out.append(f'<div style="margin:6px 0;color:{MUTED};'
+                           f'font-size:12px;">(html section omitted — '
+                           f'empty or unsafe)</div>')
+        elif info == "email-image":
+            render_image_fence(fence_lines)
+        else:
+            render_code_fence(fence_lines)
+
+    def render_code_fence(code_lines):
+        out.append('<pre style="font-family:' + MONO + ';font-size:12px;'
+                   f'line-height:1.5;margin:0 0 8px 0;padding:8px 10px;'
+                   f'background:{CODE_BG};border-left:3px solid {BORDER};'
+                   f'border-radius:3px;color:{BODY_FG};'
+                   'white-space:pre-wrap;word-break:break-word;">'
+                   + _e("\n".join(code_lines)) + "</pre>")
 
     def flush_para():
         nonlocal para
@@ -109,21 +224,17 @@ def render_markdown(text):
         list_open = False
 
     for line in lines:
+        m = _FENCE_RE.match(line)
         if in_fence:
-            if _FENCE_RE.match(line):
-                out.append('<pre style="font-family:' + MONO + ';font-size:12px;'
-                           f'line-height:1.5;margin:0 0 8px 0;padding:8px 10px;'
-                           f'background:{CODE_BG};border-left:3px solid {BORDER};'
-                           f'border-radius:3px;color:{BODY_FG};'
-                           'white-space:pre-wrap;word-break:break-word;">'
-                           + _e("\n".join(fence)) + "</pre>")
-                fence, in_fence = [], False
+            if m:
+                render_special_fence(fence_info, fence)
+                fence, fence_info, in_fence = [], "", False
             else:
                 fence.append(line)
             continue
-        if _FENCE_RE.match(line):
+        if m:
             flush_para()
-            in_fence = True
+            in_fence, fence_info = True, (m.group(1) or "").lower()
             continue
         m = _HEAD_RE.match(line)
         if m:
@@ -172,11 +283,6 @@ def render_markdown(text):
         para.append(line)
 
     if in_fence and fence:  # unterminated fence: render what we have
-        out.append('<pre style="font-family:' + MONO + ';font-size:12px;'
-                   f'line-height:1.5;margin:0 0 8px 0;padding:8px 10px;'
-                   f'background:{CODE_BG};border-left:3px solid {BORDER};'
-                   f'border-radius:3px;color:{BODY_FG};'
-                   'white-space:pre-wrap;word-break:break-word;">'
-                   + _e("\n".join(fence)) + "</pre>")
+        render_special_fence(fence_info, fence)
     flush_para()
     return "".join(out) or f'<div style="color:{MUTED};">(empty)</div>'

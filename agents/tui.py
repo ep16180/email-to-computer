@@ -44,6 +44,10 @@ BORDER = "#d0d7de"
 # "terminal mode (bare)") — single-threaded poll loop, no locking needed
 MODE_LABEL = "agent mode"
 
+# set by dispatch at import: optional panel URL (config panel_url, validated
+# http/https) linked from summary footers as the "live view" of the daemon
+PANEL_URL = ""
+
 TOOL_COLORS = {"bash": AMBER, "shell": AMBER, "write": GREEN, "edit": GREEN,
                "multiedit": GREEN, "read": BLUE, "webfetch": BLUE,
                "websearch": BLUE, "grep": BLUE, "glob": BLUE, "task": BLUE}
@@ -97,8 +101,10 @@ def _tool_color(name):
 
 # ---------- page shell ----------
 
-def _page(header_text, panels, footer_text):
-    """panels: list of (body_html, border_color)."""
+def _page(header_text, panels, footer_text, footer_html=None):
+    """panels: list of (body_html, border_color). footer_html (optional) is
+    pre-rendered trusted markup for the footer cell — only render_summary
+    passes it, to append the panel link."""
     panel_html = "".join(
         f'<tr><td style="background:{PANEL_BG};padding:10px 14px;'
         f'border-left:3px solid {color};border-bottom:1px solid {BORDER};">'
@@ -120,7 +126,8 @@ def _page(header_text, panels, footer_text):
         + panel_html +
         '<tr><td style="background:' + PAGE_BG + ';padding:8px 14px;'
         'border-top:1px solid ' + BORDER + ';">'
-        + _pre(footer_text, MUTED, 12) + '</td></tr>'
+        + (footer_html if footer_html else _pre(footer_text, MUTED, 12)) +
+        '</td></tr>'
         '</table></td></tr></table></body></html>')
 
 
@@ -265,19 +272,25 @@ def render_digest(state, batch, mode="tools"):
                                          _footer(state))
 
 
-def render_summary(state, answer, status="done", subject=None):
+def render_summary(state, answer, status="done", subject=None,
+                   image_infos=None, image_notes=None):
     """Flagship final email: answer + tool log + token footer.
 
     The answer panel renders the agent's Markdown (headings, bold, lists,
     code blocks, links) as Gmail-safe inline-styled HTML; the plain part
     keeps the raw Markdown source, wrapped.
+
+    image_infos / image_notes map ```email-image refs to validated CIDs
+    (for <img src="cid:...">) or rejection reasons (for a muted note);
+    they are passed through to md.render_markdown.
     """
     status = status or (state.status if state else "done")
     answer = str(answer or "").strip() or "(empty response)"
     answer_text = "\n".join(hard_wrap(answer))
     answer_html = (f'<div style="font-family:{MONO};font-size:13px;'
                    f'line-height:1.55;color:{BODY_FG};word-break:break-word;">'
-                   + md.render_markdown(answer) + '</div>')
+                   + md.render_markdown(answer, image_infos=image_infos,
+                                        image_notes=image_notes) + '</div>')
     panels = [(answer_html, GREEN if status in ("done", "stopped") else RED)]
 
     tool_lines = []
@@ -297,7 +310,18 @@ def render_summary(state, answer, status="done", subject=None):
     if tool_lines:
         plain += ["-- tool calls --"] + [_to_ascii(t) for t in tool_lines] + [""]
     plain.append(_plain_footer(state))
-    return "\n".join(plain), _page(header, panels, _footer(state, status))
+    footer_text = _footer(state, status)
+    footer_html = None
+    if PANEL_URL:
+        # the "live view" escape hatch: email footers link to the admin panel
+        # (config panel_url, validated http/https in core.config)
+        pre = _pre(footer_text, MUTED, 12)
+        footer_html = pre[:-len("</pre>")] + (
+            f' · <a href="{_html.escape(PANEL_URL, quote=True)}" '
+            f'style="color:{MUTED};text-decoration:underline;">open panel</a>'
+            "</pre>")
+    return "\n".join(plain), _page(header, panels, footer_text,
+                                   footer_html=footer_html)
 
 
 def _mode_text(info):

@@ -36,6 +36,17 @@ you@anywhere ◀──reply───────┘  in-thread, from the daemon 
   agent's Markdown as styled HTML, with a plain-text fallback, built to survive Gmail's
   sanitizer (inline styles, hard-wrapped art, dark-mode opt-out). See
   [Gmail-native UI](#gmail-native-ui).
+- **Rich agent output** — the agent can enrich its reply email: ```` ```email-html ````
+  fences render raw HTML through a strict allowlist **sanitizer** (inline styles, tables,
+  colored callouts — scripts, forms, event handlers and `javascript:` URLs can never
+  survive), and ```` ```email-image ```` fences attach validated workspace images (charts,
+  screenshots; png/jpeg/gif/webp, size-capped, magic-byte verified) as inline CID
+  attachments in `multipart/related`. Kill switch: `email_images`. See
+  [Rich email output](#rich-email-output).
+- **Live project preview** — the admin panel serves the agent workspace through a
+  **CSP-sandboxed** `/preview` endpoint: open any HTML project live in the dashboard,
+  isolated origin — no cookies, no panel API access, no top navigation. See
+  [Admin panel](#admin-panel).
 - **Gmail-native UI** — the daemon maintains an `Agent` label hierarchy (`Agent/Active`,
   `Agent/Waiting`, `Agent/Done`, `Agent/Error`) in its own mailbox, and every summary reply
   carries in-Gmail navigation buttons (`from:`-based searches + a prefilled "New task"
@@ -146,6 +157,9 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `terminal_approval_timeout` | `600` | Seconds a terminal command waits for an approval reply before it is blocked. |
 | `approval_tools` | `["Bash", "Write", "Edit"]` | Tool names gated when `agent_approval_mode` is `"confirm"`/`"strict"`. |
 | `approval_timeout` | `600` | Seconds a gated tool call waits for a YES/NO reply before being blocked. Must be lower than `qwen_timeout`. |
+| `email_images` | `true` | Attach ```` ```email-image ````-referenced workspace images to summary replies as inline CID attachments. `false` is the kill switch (references degrade to a note). |
+| `preview_root` | `""` | Directory the admin panel's `/preview` endpoint serves (sandboxed). Defaults to `agent_cwd` — the agent workspace. |
+| `panel_url` | `""` | Optional `http(s)` URL linked from summary email footers ("open panel") — the live view of the daemon. Validated: anything but `http://`/`https://` is rejected at startup. |
 
 ## Agent backends
 
@@ -454,6 +468,16 @@ On Linux headless servers, user services survive logout if lingering is enabled:
 
   The daemon itself is tiny — for the last two options, install it where you want the agent
   to run, not where you keep your data.
+- **Agent-authored HTML is untrusted — everything passes the sanitizer.** The agent's reply
+  is shaped by the prompt, the files it reads, and anything it fetched; a prompt-injected
+  reply could carry phishing markup. Nothing agent-authored reaches an email without a
+  rebuild through `core/sanitize.py` (allowlist tags/attributes, property-filtered inline
+  styles, `http/https/mailto`+`cid:` URLs only, escape-before-insert, depth/size caps).
+  Inline images must additionally pass workspace containment (no `..`, no absolute paths,
+  no symlink escapes), an extension allowlist, size budgets, and a magic-byte check. The
+  panel's `/preview` endpoint serves workspace files under a `Content-Security-Policy:
+  sandbox allow-scripts` header (opaque origin: no cookies, no panel API access) and every
+  mutating panel POST requires a per-session CSRF token (`X-CSRF-Token`).
 - Never commit `credentials.json`, `token.json`, or `config.json` — all gitignored.
 - Errors are emailed back to the sender, so a broken run never fails silently.
 
@@ -513,10 +537,45 @@ python admin/panel.py --port 9000     # change the port
   your tailnet can reach it (WireGuard-encrypted); the LAN is not exposed.
   Daemon state is detected from the process list + launchd, so the panel
   works with the daemon stopped.
+- **CSRF protection:** every session carries a CSRF token; all mutating POSTs
+  (`/api/flags`, `/api/daemon/*`, `/api/update`) must echo it in an
+  `X-CSRF-Token` header (the dashboard fetches it from `/api/csrf` on load).
+- **Project preview:** the *Project preview* card serves the agent workspace
+  (`preview_root`, else `agent_cwd`) through `/preview` — browse the directory
+  listing or open a path directly in the built-in iframe. Every response carries
+  `Content-Security-Policy: sandbox allow-scripts`: previewed HTML runs scripts
+  in an isolated origin — no cookies, no panel API access (credentialed fetches
+  fail), no top navigation, no form posts. Path containment is enforced after
+  symlink resolution; the endpoint is read-only (no upload/write/delete).
 
 The daemon-control and update buttons are confirm-guarded in the UI; the
 underlying actions are dry-runnable (`run_daemon_action(..., dry_run=True)` /
 `run_update(..., dry_run=True)`) for testing.
+
+## Rich email output
+
+The agent's reply email can carry more than Markdown. Two fences, both
+sanitized/validated by the daemon before anything is sent:
+
+- **```` ```email-html ````** — raw HTML for a rich section: tables, colored
+  callouts, layout. The content is rebuilt through `core/sanitize.py`'s
+  allowlist sanitizer: inline styles only (property allowlist, no `url()`),
+  links `http/https/mailto` only, no scripts/forms/iframes/event handlers,
+  everything escaped before insertion. An unsafe section degrades to a muted
+  note, never to raw markup.
+- **```` ```email-image ````** — one workspace-relative path per line, for
+  images the agent created while working (a chart, a screenshot, a render).
+  Each path passes workspace containment (no `..`, no absolute paths, no
+  symlink escapes), an extension allowlist (png/jpeg/gif/webp), per-image
+  (3 MB) and per-reply (12 MB, 8 images) budgets, and a magic-byte check —
+  then it is attached as an inline CID image (`multipart/related`), referenced
+  from the HTML as `cid:...`. Rejected references degrade to a note explaining
+  why. `email_images: false` is the kill switch.
+
+The agent is told about both fences in its prompt (see `build_prompt`). To
+draw a chart, it can write a small script that outputs one of the supported
+formats and reference the file. The plain-text part of every reply keeps the
+raw fence source, so non-HTML clients lose nothing but styling.
 
 ## Project layout
 
@@ -526,8 +585,9 @@ email-agent/
 ├── core/              # generic email machinery — no agent knowledge
 │   ├── config.py      #   config.json loading, runtime paths, constants
 │   ├── auth.py        #   one-time OAuth bootstrap → token.json
-│   ├── gmail.py       #   Gmail API: labels, fetch, in-thread send (plain+HTML), marking
+│   ├── gmail.py       #   Gmail API: labels, fetch, in-thread send (plain+HTML+CID images), marking
 │   ├── parse.py       #   MIME parsing: body, attachments, quote stripping, commands
+│   ├── sanitize.py    #   allowlist HTML sanitizer + image validation helpers
 │   ├── runstate.py    #   in-memory per-thread run state (events, tools, tokens)
 │   ├── sessions.py    #   thread→session persistence (atomic writes, metadata)
 │   └── pending.py     #   generated-but-undelivered replies (retry store)
@@ -536,12 +596,13 @@ email-agent/
 │   ├── qwen.py        #   qwen backend: headless qwen runs
 │   ├── opencode.py    #   opencode backend: headless opencode run invocations
 │   ├── tui.py         #   TUI-style email renderers (plain + Gmail-safe HTML)
+│   ├── md.py          #   Markdown → Gmail-safe HTML (+ email-html/email-image fences)
 │   ├── ui.py          #   Gmail-native UI: label board, in-Gmail navigation buttons
 │   ├── progress.py    #   batched progress digests during runs
 │   ├── commands.py    #   reply commands (/status /sessions /open /tail /stop /help)
 │   ├── approval_gate.py  # PreToolUse hook: writes a request, waits for a decision
 │   └── approvals.py   #   bridges approval requests/decisions to the email thread
-├── admin/             # local admin dashboard (draft): panel.py + index.html
+├── admin/             # local admin dashboard: panel.py + index.html + login.html
 ├── tests/
 │   └── test_email_agent.py   # offline test suite (no network, no mailbox)
 ├── setup.sh           # venv + deps + config scaffold

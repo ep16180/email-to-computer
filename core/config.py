@@ -83,6 +83,13 @@ DEFAULTS = {
     "approval_timeout": 600,     # seconds a tool call waits for an approval reply
     "command_token": None,       # optional shared secret: every email must contain
                                  # it in the subject or body (From: is spoofable)
+    "email_images": True,        # attach agent-referenced images (```email-image
+                                 # fences in the answer) to summary replies as
+                                 # inline CID attachments; kill switch
+    "preview_root": "",          # directory the admin panel's /preview endpoint
+                                 # serves (default: agent_cwd — the agent workspace)
+    "panel_url": "",             # optional URL (http/https) linked from summary
+                                 # email footers as the panel's "live view"
 }
 
 
@@ -128,6 +135,16 @@ def load_config(path=None):
                          "positive number of seconds")
     if cfg.get("command_token") and len(str(cfg["command_token"]).strip()) < 8:
         raise SystemExit("config.json: command_token must be at least 8 characters")
+    # panel_url lands in email footers as an <a href> — only http(s) ever
+    # passes (a javascript: URL there would be a stored-XSS vector in every
+    # recipient's mail)
+    panel_url = str(cfg.get("panel_url") or "").strip()
+    if panel_url and not panel_url.lower().startswith(("http://", "https://")):
+        raise SystemExit("config.json: panel_url must start with http:// or "
+                         "https:// (or be empty)")
+    if len(panel_url) > 500:
+        raise SystemExit("config.json: panel_url is too long (max 500 characters)")
+    cfg["panel_url"] = panel_url
     return cfg
 
 
@@ -177,3 +194,7 @@ UPDATE_CHECK = _as_bool(CFG["update_check"])
 UPDATE_CHECK_HOURS = int(CFG["update_check_hours"])
 UPDATE_REPO = str(CFG["update_repo"])
 AUTO_UPDATE = _as_bool(CFG["auto_update"])
+EMAIL_IMAGES = _as_bool(CFG["email_images"])
+PREVIEW_ROOT = str(CFG.get("preview_root") or "").strip()
+# scheme validation happens in load_config() (fail at startup, not at render)
+PANEL_URL = str(CFG.get("panel_url") or "").strip()

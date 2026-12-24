@@ -45,6 +45,7 @@ import base64
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 import uuid
@@ -53,19 +54,25 @@ from datetime import datetime, timezone
 from email import message_from_bytes
 from email.utils import parseaddr
 
-from agents import commands, progress, terminal, tui, ui
+from agents import commands, md, progress, terminal, tui, ui
 from agents.approvals import ApprovalsManager
-from core import gmail, parse, pending, runstate, sessions, version
-from core.config import (ALLOWED_SENDERS, AGENT_APPROVAL_MODE, AGENT_ENABLED,
-                         APPROVAL_TIMEOUT, APPROVALS_DIR, ATTACHMENT_DIR,
-                         COMMAND_TOKEN, FAILED_LABEL, FROM_ADDRESS,
-                         MAX_SEND_ATTEMPTS, PROCESSED_LABEL, PROGRESS_UPDATES,
+from core import gmail, parse, pending, runstate, sanitize, sessions, version
+from core.config import (ALLOWED_SENDERS, AGENT_APPROVAL_MODE, AGENT_CWD,
+                         AGENT_ENABLED, APPROVAL_TIMEOUT, APPROVALS_DIR,
+                         ATTACHMENT_DIR, COMMAND_TOKEN, EMAIL_IMAGES,
+                         FAILED_LABEL, FROM_ADDRESS, MAX_SEND_ATTEMPTS,
+                         PANEL_URL, PROCESSED_LABEL, PROGRESS_UPDATES,
                          PROGRESS_BATCH_EVENTS, PROGRESS_FLUSH_SECONDS,
                          SIGNATURE_SUFFIX, STATUS_LABELS, TERMINAL_APPROVAL_MODE,
                          TERMINAL_APPROVAL_TIMEOUT, TERMINAL_ENABLED)
 from core.fsutil import write_private
+from pathlib import Path
 
 log = logging.getLogger("email-agent")
+
+# summary footers link to the admin panel when panel_url is configured
+# (validated http/https in core.config)
+tui.PANEL_URL = PANEL_URL
 
 # agent tool-call gate mode (legacy module name kept: tests and older callers
 # patch dispatch.APPROVAL_MODE; "confirm" and "strict" both mean gated)
@@ -101,6 +108,17 @@ def build_prompt(sender_addr, subject, body, attachment_count):
     if attachment_count:
         prompt += (f"\n\nThe email included {attachment_count} attachment(s), provided "
                    "with this request — answer based on their actual content.")
+    prompt += (
+        "\n\nFORMATTING: the reply is delivered as a styled email. Two fences "
+        "enrich it:\n"
+        "- ```email-html ... ``` — raw HTML for a rich section (tables, colored "
+        "callouts). It is rebuilt through a strict allowlist sanitizer: inline "
+        "styles only, no scripts/forms/iframes, links http/https/mailto only.\n"
+        "- ```email-image ... ``` — one workspace-relative path per line for an "
+        "image file you created in the workspace (e.g. a chart.png). Each path "
+        "is validated and attached inline (png/jpeg/gif/webp, size-capped); "
+        "invalid ones degrade to a note. To draw a chart, write a small script "
+        "that outputs one of those formats, then reference the file.")
     return prompt
 
 
@@ -108,7 +126,8 @@ def _send_cached_reply(svc, entry):
     try:
         gmail.send_reply(svc, entry["to"], entry["subject"], entry["reply"],
                          entry["thread_id"], entry["in_reply_to"],
-                         entry["references"], html=entry.get("html"))
+                         entry["references"], html=entry.get("html"),
+                         inline_images=entry.get("images") or None)
         return True
     except Exception:
         log.exception("failed to send reply for message %s", entry["msg_id"])
@@ -116,13 +135,15 @@ def _send_cached_reply(svc, entry):
 
 
 def _deliver_reply(svc, labels, msg_id, sender_addr, subject, thread_id,
-                   msg_id_header, references, plain, html_body, pending_store):
+                   msg_id_header, references, plain, html_body, pending_store,
+                   images=None):
     """Cache the reply, send it, mark processed. Send failures never lose the
-    reply: it is retried from the pending store on later passes."""
+    reply: it is retried from the pending store on later passes. `images`
+    (validated inline-image dicts) survive retries via the pending entry."""
     entry = {"msg_id": msg_id, "to": sender_addr, "subject": subject,
              "reply": plain, "html": html_body, "thread_id": thread_id,
              "in_reply_to": msg_id_header, "references": references,
-             "attempts": 1}
+             "attempts": 1, "images": images or []}
     pending_store[msg_id] = entry
     pending.save_pending(pending_store)
 
@@ -136,6 +157,87 @@ def _deliver_reply(svc, labels, msg_id, sender_addr, subject, thread_id,
     else:
         log.warning("reply cached; will retry send (%d/%d attempts used)",
                     entry["attempts"], MAX_SEND_ATTEMPTS)
+
+
+_CID_NAME_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _collect_inline_images(refs, workspace=None):
+    """Validate ```email-image refs and assign CID names.
+
+    Returns (infos, notes): infos is [{"ref", "path", "cid", "mime"}, ...]
+    for every ref that passes ALL gates — workspace containment (absolute
+    paths, '..' segments and symlink escapes rejected), extension allowlist
+    (png/jpeg/gif/webp), existence, per-image and total size budgets, and a
+    magic-byte check so the bytes really are the image the extension claims.
+    notes maps rejected refs to a human-readable reason for the email.
+    """
+    workspace = Path(workspace or AGENT_CWD)
+    infos, notes = [], {}
+    seen = set()
+    total = 0
+    for ref in refs[:sanitize.IMAGES_MAX_COUNT]:
+        ref = md.normalize_image_ref(ref)
+        if not ref or ref in seen:
+            continue
+        seen.add(ref)
+
+        def reject(reason):
+            notes.setdefault(ref, reason)
+
+        p = Path(ref)
+        if p.is_absolute():
+            reject("absolute paths are not allowed")
+            continue
+        if ".." in p.parts:
+            reject("path escapes the workspace")
+            continue
+        try:
+            resolved = (workspace / ref).resolve()
+            root = workspace.resolve()
+        except OSError:
+            reject("unresolvable path")
+            continue
+        if not resolved.is_relative_to(root):
+            reject("path escapes the workspace")
+            continue
+        mime = sanitize.IMAGE_MIMES.get(resolved.suffix.lower())
+        if not mime:
+            reject(f"unsupported file type {resolved.suffix or '(none)'}")
+            continue
+        if not resolved.is_file():
+            reject("file not found")
+            continue
+        try:
+            size = resolved.stat().st_size
+        except OSError:
+            reject("file not readable")
+            continue
+        if size > sanitize.IMAGE_MAX_BYTES:
+            reject(f"file exceeds the {sanitize.IMAGE_MAX_BYTES // (1024 * 1024)} MB limit")
+            continue
+        if total + size > sanitize.IMAGES_MAX_TOTAL:
+            reject("image budget for this reply exceeded")
+            continue
+        try:
+            with open(resolved, "rb") as fh:
+                head = fh.read(16)
+        except OSError:
+            reject("file not readable")
+            continue
+        if sanitize.magic_image_mime(head) != mime:
+            reject(f"content is not a valid {mime.split('/', 1)[1]} image")
+            continue
+        base = _CID_NAME_RE.sub("_", resolved.name)[:48] or "image"
+        infos.append({"ref": ref, "path": str(resolved),
+                      "cid": f"img{len(infos) + 1}-{base}", "mime": mime})
+        total += size
+    if len(refs) > sanitize.IMAGES_MAX_COUNT:
+        for ref in refs[sanitize.IMAGES_MAX_COUNT:]:
+            ref = md.normalize_image_ref(ref)
+            if ref and ref not in seen:
+                notes.setdefault(ref, "too many images in one reply")
+    return infos, notes
 
 
 def _wait_terminal_decision(approvals_dir, rid, timeout):
@@ -593,8 +695,23 @@ def _handle_message(svc, ref, labels, thread_sessions, backend):
 
     # the final reply is the flagship TUI summary: answer panel + tool log +
     # token footer + Gmail navigation buttons (plain part degrades gracefully)
+    # ```email-image refs are validated here and attached as inline CID images
+    image_infos, image_notes, images_for_send = {}, {}, []
+    if EMAIL_IMAGES:
+        try:
+            infos, notes = _collect_inline_images(md.extract_images(summary))
+            image_infos = {i["ref"]: i["cid"] for i in infos}
+            image_notes = notes
+            images_for_send = [{"cid": i["cid"], "path": i["path"],
+                                "mime": i["mime"]} for i in infos]
+        except Exception:
+            log.exception("image collection failed; replying without images")
+            image_infos, image_notes, images_for_send = {}, {}, []
     try:
-        plain, html_body = tui.render_summary(state, summary, status, subject=subject)
+        plain, html_body = tui.render_summary(state, summary, status,
+                                              subject=subject,
+                                              image_infos=image_infos,
+                                              image_notes=image_notes)
         plain += ui.nav_footer_plain()
         html_body += ui.nav_footer_html()
     except Exception:
@@ -604,6 +721,8 @@ def _handle_message(svc, ref, labels, thread_sessions, backend):
         plain = (f"{summary}\n\n-- email-agent v{version.CURRENT_VERSION} "
                  f"[{tui.MODE_LABEL}] --")
         html_body = None
+        images_for_send = []  # no HTML part → nothing can reference a CID
 
     _deliver_reply(svc, labels, msg_id, sender_addr, subject, thread_id,
-                   msg_id_header, references, plain, html_body, pending_store)
+                   msg_id_header, references, plain, html_body, pending_store,
+                   images=images_for_send)

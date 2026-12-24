@@ -4316,5 +4316,363 @@ if _panel_path.exists():
 else:
     print("  (admin/panel.py absent — skipping panel redaction tests)")
 
+# ---------- rich email: allowlist sanitizer ----------
+print("[sanitize]")
+from core import sanitize as sanitize_mod
+
+sh = sanitize_mod.sanitize_html
+check("sanitize: script dropped with content",
+      sh("<p>hi</p><script>alert(1)</script><b>ok</b>") == "<p>hi</p><b>ok</b>",
+      sh("<p>hi</p><script>alert(1)</script><b>ok</b>"))
+check("sanitize: style dropped with content",
+      "body{}" not in sh("<style>body{}</style><p>x</p>") and "<p>x</p>" in sh("<style>body{}</style><p>x</p>"))
+_out = sh('<img src="x" onerror="alert(1)">')
+check("sanitize: img event handler dropped",
+      "onerror" not in _out and "alert" not in _out, _out)
+_out = sh('<a href="javascript:alert(1)">x</a>')
+check("sanitize: javascript: link unwrapped",
+      "javascript" not in _out and ">x</a>" in _out, _out)
+_out = sh('<a href="JaVaScRiPt&colon;alert(1)">x</a>')
+check("sanitize: entity-obfuscated scheme rejected",
+      "javascript" not in _out and "href" not in _out, _out)
+_out = sh("""<div title='" onmouseover="alert(1)'>x</div>""")
+check("sanitize: attribute quote breakout escaped",
+      '" onmouseover=' not in _out and "&quot;" in _out, _out)
+_out = sh("<svg onload=alert(1)><circle>x</circle></svg><p>ok</p>")
+check("sanitize: svg dropped with content", "alert" not in _out and "<p>ok</p>" in _out, _out)
+_out = sh("<iframe src='x'></iframe><form action='x'><input name='a'></form><p>ok</p>")
+check("sanitize: iframe/form dropped", "iframe" not in _out and "<form" not in _out and "<p>ok</p>" in _out, _out)
+check("sanitize: comments dropped", "<!--" not in sh("<!-- <script>x</script> --><p>ok</p>"))
+_out = sh("<b><p>x</p>")
+check("sanitize: unclosed tags balanced",
+      _out.count("<b>") == 1 and _out.count("</b>") == 1 and _out.startswith("<b><p>x</p></b>"), _out)
+_out = sh('<table><tr><td colspan="2" style="color:red;background:url(javascript:x)">a</td></tr></table>')
+check("sanitize: style url() rejected, colspan kept",
+      'colspan="2"' in _out and "url(" not in _out and "color:red" in _out, _out)
+_out = sh("<div>" * 200 + "x" + "</div>" * 200)
+check("sanitize: depth bomb capped", len(_out) < 20000 and "x" in _out, str(len(_out)))
+_out = sh("<p>" + "x" * (sanitize_mod.MAX_OUTPUT + 100) + "</p>")
+check("sanitize: output cap appends note",
+      "truncated" in _out and len(_out) < sanitize_mod.MAX_OUTPUT + 500, str(len(_out)))
+_out = sh("<p>" + "y" * (sanitize_mod.MAX_INPUT + 1000) + "</p>")
+check("sanitize: input cap + note", "input truncated" in _out)
+check("sanitize: safe_url matrix",
+      sanitize_mod.safe_url("javascript:alert(1)") is None
+      and sanitize_mod.safe_url("jav\tascript:x") is None
+      and sanitize_mod.safe_url("jav\x00ascript:x") is None
+      and sanitize_mod.safe_url("//evil.com") is None
+      and sanitize_mod.safe_url("data:text/html,x") is None
+      and sanitize_mod.safe_url("relative/path") is None
+      and sanitize_mod.safe_url("https://ok.dev/a") == "https://ok.dev/a"
+      and sanitize_mod.safe_url("mailto:a@b.c") == "mailto:a@b.c"
+      and sanitize_mod.safe_url("cid:img1-chart.png", ("cid", "http", "https")) == "cid:img1-chart.png"
+      and sanitize_mod.safe_url("cid:x", ("http", "https")) is None)
+check("sanitize: style property allowlist",
+      sanitize_mod.sanitize_style("color:red;font-weight:bold;behavior:url(x)") == "color:red;font-weight:bold",
+      sanitize_mod.sanitize_style("color:red;font-weight:bold;behavior:url(x)"))
+check("sanitize: style expression/url rejected",
+      sanitize_mod.sanitize_style("width:expression(alert(1))") == ""
+      and sanitize_mod.sanitize_style("background:url(javascript:x)") == ""
+      and sanitize_mod.sanitize_style("color:red") == "color:red"
+      and sanitize_mod.sanitize_style("-4px;margin") == "")
+check("sanitize: magic_image_mime",
+      sanitize_mod.magic_image_mime(b"\x89PNG\r\n\x1a\n....") == "image/png"
+      and sanitize_mod.magic_image_mime(b"\xff\xd8\xff\xe0") == "image/jpeg"
+      and sanitize_mod.magic_image_mime(b"GIF89a...") == "image/gif"
+      and sanitize_mod.magic_image_mime(b"RIFF\x00\x00\x00\x00WEBPVP8 ") == "image/webp"
+      and sanitize_mod.magic_image_mime(b"<?php system($_GET);") is None
+      and sanitize_mod.magic_image_mime(b"") is None)
+check("sanitize: IMAGE_MIMES extension set",
+      set(sanitize_mod.IMAGE_MIMES) == {".png", ".jpg", ".jpeg", ".gif", ".webp"})
+
+# ---------- md: email-html / email-image fences ----------
+print("[md rich fences]")
+h = md_mod.render_markdown(
+    "text\n\n```email-html\n<div style=\"color:red\">ok</div><script>alert(1)</script>\n```\n")
+check("md: email-html sanitized + rendered",
+      '<div style="color:red">ok</div>' in h and "<script" not in h, h[:200])
+h = md_mod.render_markdown("```email-html\n<script>alert(1)</script>\n```\n")
+check("md: email-html all-unsafe -> note",
+      "html section omitted" in h and "<script" not in h)
+h = md_mod.render_markdown("```email-image\nchart.png\n./plot.png\n```\n",
+                           image_infos={"chart.png": "img1-chart.png",
+                                        "plot.png": "img2-plot.png"})
+check("md: email-image valid -> cid img",
+      'src="cid:img1-chart.png"' in h and 'src="cid:img2-plot.png"' in h, h[:300])
+h = md_mod.render_markdown("```email-image\nchart.png\nsecret.svg\n```\n",
+                           image_infos={"chart.png": "img1-chart.png"},
+                           image_notes={"secret.svg": "unsupported file type .svg"})
+check("md: email-image rejected -> note",
+      "cid:secret" not in h and "unsupported file type .svg" in h, h[:300])
+refs = md_mod.extract_images("```email-image\nb.png\na.png\nb.png\n```\nplain\n```python\nx.png\n```\n")
+check("md: extract_images ordered+dedup+fence-scoped", refs == ["b.png", "a.png"], str(refs))
+check("md: normalize_image_ref strips ./ and trims",
+      md_mod.normalize_image_ref("  ./a/b.png  ") == "a/b.png")
+check("md: ordinary fence still a code block",
+      "<pre" in md_mod.render_markdown("```python\nprint(1)\n```"))
+check("md: unterminated email-image fence renders",
+      "not attached" in md_mod.render_markdown("```email-image\nunclosed.png"))
+
+# ---------- tui: summary images + panel footer link ----------
+print("[tui rich summary]")
+# fresh runstate: the module-level `st` was reassigned by the terminal tests
+stR = runstate_mod.begin("t-rich", "subj", "ses_abc123456789", "opencode")
+_orig_panel_url = tui_mod.PANEL_URL
+try:
+    tui_mod.PANEL_URL = "https://panel.example.invalid"
+    plain_i, html_i = tui_mod.render_summary(
+        stR, "```email-image\nchart.png\n```\n", "done",
+        image_infos={"chart.png": "img1-chart.png"})
+    check("summary: image fence -> cid img", 'src="cid:img1-chart.png"' in html_i)
+    check("summary: panel link in footer html",
+          'href="https://panel.example.invalid"' in html_i and "open panel" in html_i)
+    check("summary: plain part has no markup",
+          "<img" not in plain_i and "<" not in plain_i)
+    tui_mod.PANEL_URL = ""
+    plain_n, html_n = tui_mod.render_summary(stR, "x", "done")
+    check("summary: no panel_url -> no link",
+          "open panel" not in html_n and "panel.example" not in html_n)
+finally:
+    tui_mod.PANEL_URL = _orig_panel_url
+
+# ---------- send_reply: inline CID images ----------
+print("[send_reply images]")
+with tempfile.TemporaryDirectory() as td:
+    img = Path(td) / "chart.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    svc = FakeSvc()
+    core_gmail.send_reply(
+        svc, "a@b.c", "s", "body", "t", None, None,
+        html='<img src="cid:img1-chart.png">',
+        inline_images=[{"cid": "img1-chart.png", "path": str(img),
+                        "mime": "image/png"}])
+    out = message_from_bytes(base64.urlsafe_b64decode(svc.u.msgs.sent[0]["raw"]))
+    check("images: multipart/related envelope",
+          out.get_content_type() == "multipart/related", out.get_content_type())
+    parts = list(out.walk())
+    types = [p.get_content_type() for p in parts]
+    check("images: alternative inside related",
+          "multipart/alternative" in types and "text/html" in types
+          and "text/plain" in types, str(types))
+    img_parts = [p for p in parts if p.get_content_type() == "image/png"]
+    check("images: image part with Content-ID + inline disposition",
+          len(img_parts) == 1
+          and img_parts[0]["Content-ID"] == "<img1-chart.png>"
+          and "inline" in (img_parts[0]["Content-Disposition"] or ""),
+          str(img_parts[0].items() if img_parts else None))
+    html_part = next(p for p in parts if p.get_content_type() == "text/html")
+    check("images: html references the cid",
+          b"cid:img1-chart.png" in html_part.get_payload(decode=True))
+    svc = FakeSvc()
+    core_gmail.send_reply(
+        svc, "a@b.c", "s", "body", "t", None, None, html="x",
+        inline_images=[{"cid": "img1-gone.png", "path": str(Path(td) / "gone.png"),
+                        "mime": "image/png"}])
+    out = message_from_bytes(base64.urlsafe_b64decode(svc.u.msgs.sent[0]["raw"]))
+    check("images: missing file skipped, reply still sent",
+          len([p for p in out.walk() if p.get_content_type() == "image/png"]) == 0)
+    svc = FakeSvc()
+    core_gmail.send_reply(
+        svc, "a@b.c", "s", "body", "t", None, None, html="x",
+        inline_images=[{"cid": "bad cid\r\nX-Evil: 1", "path": str(img),
+                        "mime": "image/png"}])
+    out = message_from_bytes(base64.urlsafe_b64decode(svc.u.msgs.sent[0]["raw"]))
+    check("images: cid with header chars rejected",
+          "X-Evil" not in out.as_bytes().decode("utf-8", "replace")
+          and out.get_content_type() == "multipart/alternative"
+          and not [p for p in out.walk() if p.get_content_maintype() == "image"],
+          out.get_content_type())
+
+# ---------- dispatch: inline image validation ----------
+print("[dispatch image validation]")
+with tempfile.TemporaryDirectory() as td:
+    ws = Path(td) / "ws"
+    ws.mkdir()
+    (ws / "chart.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    (ws / "plot.jpeg").write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 64)
+    (ws / "fake.png").write_bytes(b"<?php system($_GET['c']); ?>")
+    (ws / "notes.svg").write_text("<svg/>")
+    outside = Path(td) / "outside.png"
+    outside.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    os.symlink(outside, ws / "escape.png")
+
+    infos, notes = dispatch._collect_inline_images(
+        ["chart.png", "./plot.jpeg", "fake.png", "notes.svg", "escape.png",
+         "../outside.png", "/etc/passwd", "gone.png"], workspace=ws)
+    cids = {i["ref"]: i["cid"] for i in infos}
+    check("images: valid png+jpeg collected",
+          "chart.png" in cids and "plot.jpeg" in cids
+          and cids["chart.png"].startswith("img1-") and cids["plot.jpeg"].startswith("img2-"),
+          str(cids))
+    check("images: mime from extension",
+          {i["mime"] for i in infos} == {"image/png", "image/jpeg"},
+          str([i["mime"] for i in infos]))
+    check("images: wrong content rejected",
+          "not a valid" in notes.get("fake.png", ""), str(notes))
+    check("images: svg rejected", "unsupported" in notes.get("notes.svg", ""), str(notes))
+    check("images: symlink escape rejected", "escapes" in notes.get("escape.png", ""), str(notes))
+    check("images: .. rejected", "escapes" in notes.get("../outside.png", ""), str(notes))
+    check("images: absolute rejected", "absolute" in notes.get("/etc/passwd", ""), str(notes))
+    check("images: missing rejected", "not found" in notes.get("gone.png", ""), str(notes))
+    orig_max = sanitize_mod.IMAGE_MAX_BYTES
+    try:
+        sanitize_mod.IMAGE_MAX_BYTES = 32
+        infos2, notes2 = dispatch._collect_inline_images(["chart.png"], workspace=ws)
+        check("images: per-image size cap enforced",
+              not infos2 and "MB limit" in notes2.get("chart.png", ""), str(notes2))
+    finally:
+        sanitize_mod.IMAGE_MAX_BYTES = orig_max
+    many = [f"i{n}.png" for n in range(12)]
+    for n in range(12):
+        (ws / f"i{n}.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    infos3, notes3 = dispatch._collect_inline_images(many, workspace=ws)
+    check("images: count cap (8 per reply)",
+          len(infos3) == sanitize_mod.IMAGES_MAX_COUNT
+          and len(notes3) == 12 - sanitize_mod.IMAGES_MAX_COUNT,
+          f"{len(infos3)} infos, {len(notes3)} notes")
+
+# ---------- config: rich-email keys ----------
+print("[config rich keys]")
+check("config: new defaults present",
+      core_config.DEFAULTS.get("email_images") is True
+      and "preview_root" in core_config.DEFAULTS
+      and "panel_url" in core_config.DEFAULTS)
+with tempfile.TemporaryDirectory() as td:
+    p = Path(td) / "config.json"
+    p.write_text(json.dumps({"allowed_senders": ["a@b.c"],
+                             "panel_url": "javascript:alert(1)"}))
+    try:
+        core_config.load_config(p)
+        check("config: panel_url javascript: rejected", False)
+    except SystemExit:
+        check("config: panel_url javascript: rejected", True)
+    p.write_text(json.dumps({"allowed_senders": ["a@b.c"],
+                             "panel_url": "https://panel.example"}))
+    cfg = core_config.load_config(p)
+    check("config: panel_url https accepted",
+          cfg["panel_url"] == "https://panel.example")
+
+# ---------- panel: CSRF + preview (loopback e2e) ----------
+if _panel_path.exists():
+    print("[panel csrf + preview]")
+    tok = admin_panel.issue_session()
+    check("csrf: session valid + token issued",
+          admin_panel.session_valid(tok) and bool(admin_panel.session_csrf(tok)))
+    check("csrf: correct token accepted",
+          admin_panel.csrf_ok(tok, admin_panel.session_csrf(tok)))
+    check("csrf: wrong/empty/bogus token rejected",
+          not admin_panel.csrf_ok(tok, "nope")
+          and not admin_panel.csrf_ok(tok, "")
+          and not admin_panel.csrf_ok("bogus", admin_panel.session_csrf(tok)))
+    admin_panel.drop_session(tok)
+    check("csrf: dropped session invalid", not admin_panel.session_valid(tok))
+
+    with tempfile.TemporaryDirectory() as td:
+        proot = Path(td)
+        ws = proot / "ws"
+        (ws / "sub").mkdir(parents=True)
+        (ws / "index.html").write_text("<h1>hello</h1>")
+        (ws / "sub" / "app.html").write_text("<p>app</p>")
+        (ws / "style.css").write_text("body{}")
+        (ws / "<x>.png").write_text("")
+        os.symlink(Path(td) / "outside.html", ws / "link.html")  # dangling escape
+        (proot / "config.json").write_text(json.dumps(
+            {"panel_password": "pw", "preview_root": str(ws)}))
+        base = admin_panel.preview_base(proot)
+        check("preview: base from config", base == ws.resolve(), str(base))
+        t, err = admin_panel.resolve_preview_path(base, "sub/app.html")
+        check("preview: inside path resolves", t is not None and err is None, str(err))
+        t, err = admin_panel.resolve_preview_path(base, "../escape.html")
+        check("preview: .. rejected", t is None and "escapes" in (err or ""), str(err))
+        t, err = admin_panel.resolve_preview_path(base, "/etc/passwd")
+        check("preview: absolute rejected", t is None, str(err))
+        t, err = admin_panel.resolve_preview_path(base, "link.html")
+        check("preview: symlink escape rejected",
+              t is None and "escapes" in (err or ""), str(err))
+        listing = admin_panel.render_preview_listing(base, base)
+        check("preview: listing links + escapes names",
+              "index.html" in listing and "&lt;x&gt;" in listing
+              and "<script" not in listing.lower(), listing[:200])
+
+    import threading as _th_p
+    import urllib.error
+    import urllib.request
+
+    with tempfile.TemporaryDirectory() as td:
+        proot = Path(td)
+        ws = proot / "ws"
+        ws.mkdir()
+        (ws / "index.html").write_text("<h1>hi</h1><script>parent?</script>")
+        (proot / "config.json").write_text(json.dumps(
+            {"panel_password": "test-pw-42", "preview_root": str(ws)}))
+        server = admin_panel.ThreadingHTTPServer(
+            ("127.0.0.1", 0), admin_panel.make_handler(proot, None))
+        port = server.server_address[1]
+        th = _th_p.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+
+            def req(path, data=None, headers=None, method=None):
+                r = urllib.request.Request(base_url + path, data=data,
+                                           headers=headers or {}, method=method)
+                try:
+                    with urllib.request.urlopen(r, timeout=5) as resp:
+                        return resp.status, dict(resp.headers), resp.read()
+                except urllib.error.HTTPError as e:
+                    return e.code, dict(e.headers), e.read()
+
+            code, _, _ = req("/preview/")
+            check("panel e2e: preview requires auth", code == 401, str(code))
+            code, _, _ = req("/api/login",
+                             data=json.dumps({"password": "wrong"}).encode(),
+                             headers={"Content-Type": "application/json"})
+            check("panel e2e: wrong password 401", code == 401, str(code))
+            code, hdrs, body = req(
+                "/api/login",
+                data=json.dumps({"password": "test-pw-42"}).encode(),
+                headers={"Content-Type": "application/json"})
+            cookie = hdrs.get("Set-Cookie", "").split(";")[0]
+            csrf = json.loads(body).get("csrf", "")
+            check("panel e2e: login issues cookie + csrf",
+                  code == 200 and cookie.startswith("panel_session=")
+                  and bool(csrf), f"{code} {cookie[:24]}")
+            auth = {"Cookie": cookie}
+            code, _, _ = req("/api/flags",
+                             data=json.dumps({"poll_seconds": 15}).encode(),
+                             headers={**auth, "Content-Type": "application/json"})
+            check("panel e2e: flags POST without CSRF -> 403", code == 403, str(code))
+            code, _, body = req(
+                "/api/flags",
+                data=json.dumps({"poll_seconds": 15}).encode(),
+                headers={**auth, "Content-Type": "application/json",
+                         "X-CSRF-Token": csrf})
+            check("panel e2e: flags POST with CSRF -> 200",
+                  code == 200 and json.loads(body).get("ok"), str(code))
+            code, _, _ = req("/api/daemon/start", method="POST", headers=auth)
+            check("panel e2e: daemon POST without CSRF -> 403", code == 403, str(code))
+            code, _, body = req("/api/csrf", headers=auth)
+            check("panel e2e: /api/csrf returns the token",
+                  code == 200 and json.loads(body)["csrf"] == csrf, str(code))
+            code, hdrs, body = req("/preview/", headers=auth)
+            check("panel e2e: preview listing 200 + CSP sandbox",
+                  code == 200
+                  and "sandbox" in hdrs.get("Content-Security-Policy", "")
+                  and b"index.html" in body, str(code))
+            code, hdrs, body = req("/preview/index.html", headers=auth)
+            check("panel e2e: preview html served + sandboxed + nosniff",
+                  code == 200
+                  and hdrs.get("Content-Type", "").startswith("text/html")
+                  and "sandbox" in hdrs.get("Content-Security-Policy", "")
+                  and hdrs.get("X-Content-Type-Options") == "nosniff"
+                  and b"<h1>hi</h1>" in body, str(code))
+            code, _, _ = req("/preview/%2e%2e/%2e%2e/etc/passwd", headers=auth)
+            check("panel e2e: traversal rejected", code in (403, 404), str(code))
+            code, _, _ = req("/preview/nope.html", headers=auth)
+            check("panel e2e: missing file 404", code == 404, str(code))
+        finally:
+            server.shutdown()
+            server.server_close()
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

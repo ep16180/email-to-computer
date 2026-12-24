@@ -1,8 +1,12 @@
 """Gmail API layer: service construction, labels, fetch, in-thread reply, marking."""
 import base64
 import logging
+import re
+from pathlib import Path
 
+from email.encoders import encode_base64
 from email.message import EmailMessage
+from email.mime.base import MIMEBase
 from email.utils import formatdate, make_msgid
 from googleapiclient.discovery import build
 
@@ -101,10 +105,22 @@ def send_notice(svc, to_addr, subject, body):
     return svc.users().messages().send(userId="me", body={"raw": raw}).execute()
 
 
+_CID_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+_INLINE_IMAGE_MAX = 15 * 1024 * 1024  # per-image hard cap at send time
+
+
 def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references,
-               html=None, label_ids=None):
+               html=None, inline_images=None, label_ids=None):
     """Send an in-thread reply. With `html`, sends multipart/alternative
-    (plain first, HTML second) so TUI-styled mail degrades gracefully."""
+    (plain first, HTML second) so TUI-styled mail degrades gracefully.
+
+    With `inline_images` — [{"cid", "path", "mime"}, ...] as produced by
+    dispatch's image validation — the message becomes multipart/related:
+    the alternative part plus one inline image part per entry, each with
+    Content-ID: <cid> so the HTML can reference it as cid:<cid>. Unreadable
+    or malformed entries are skipped with a warning: a missing image must
+    never lose the reply.
+    """
     # folded headers from the original message may contain newlines, which
     # the email module rejects when re-setting them
     in_reply_to = " ".join((in_reply_to or "").split())
@@ -121,9 +137,45 @@ def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references,
     refs = (references + " " + in_reply_to).strip() if in_reply_to else references
     if refs:
         reply["References"] = refs
-    reply.set_content(body)
-    if html:
-        reply.add_alternative(html, subtype="html")
+    images = [img for img in (inline_images or [])
+              if isinstance(img, dict)
+              and _CID_SAFE_RE.match(str(img.get("cid") or ""))
+              and img.get("path") and img.get("mime")]
+    if images:
+        # Inline images need a multipart/related envelope. Two EmailMessage
+        # API traps: make_related() refuses to convert FROM alternative, and
+        # add_attachment() always forces the top level to mixed. So build the
+        # related envelope first (To/From/... stay on top), attach the
+        # finished alternative inside it, and add each image as a bare
+        # base64 MIMEBase part — plain attach(), no forced conversion.
+        reply.make_related()
+        inner = EmailMessage()
+        inner.set_content(body)
+        if html:
+            inner.add_alternative(html, subtype="html")
+        reply.attach(inner)
+        for img in images:
+            cid = str(img["cid"])
+            try:
+                data = Path(img["path"]).read_bytes()
+            except OSError:
+                log.warning("inline image %s unreadable; skipping", img["path"])
+                continue
+            if len(data) > _INLINE_IMAGE_MAX:
+                log.warning("inline image %s oversized (%d bytes); skipping",
+                            img["path"], len(data))
+                continue
+            maintype, _, subtype = str(img["mime"]).partition("/")
+            part = MIMEBase(maintype or "image", subtype or "png")
+            part.set_payload(data)
+            encode_base64(part)
+            part.add_header("Content-Disposition", f'inline; filename="{cid}"')
+            part.add_header("Content-ID", f"<{cid}>")
+            reply.attach(part)
+    else:
+        reply.set_content(body)
+        if html:
+            reply.add_alternative(html, subtype="html")
     raw = base64.urlsafe_b64encode(reply.as_bytes()).decode()
     send_body = {"raw": raw, "threadId": thread_id}
     if label_ids:

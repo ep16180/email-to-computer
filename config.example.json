@@ -36,5 +36,8 @@
   "terminal_approval_timeout": 600,
   "approval_tools": ["Bash", "Write", "Edit"],
   "approval_timeout": 600,
-  "command_token": null
+  "command_token": null,
+  "email_images": true,
+  "preview_root": "",
+  "panel_url": ""
 }

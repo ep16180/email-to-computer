@@ -192,6 +192,10 @@
         <span class="switch"><input type="checkbox" id="agent_enabled"><span class="slider"></span></span>
       </div>
       <div class="row">
+        <label>Email images <span class="muted">(CID attachments)</span></label>
+        <span class="switch"><input type="checkbox" id="email_images"><span class="slider"></span></span>
+      </div>
+      <div class="row">
         <label>Approval mode <span class="muted">(tool calls)</span></label>
         <select id="agent_approval_mode">
           <option value="off">off</option>
@@ -258,6 +262,26 @@
       <div class="muted" style="font-size:12px; margin-top:6px">
         launchd: <span id="daemon-svc" class="mono">…</span>
       </div>
+    </div>
+  </div>
+
+  <h2>Project preview <span class="muted">(sandboxed — scripts cannot touch the panel)</span></h2>
+  <div class="panel">
+    <div class="row" style="gap:8px; flex-wrap:wrap; justify-content:flex-start">
+      <input type="text" id="preview-path" placeholder="relative path, e.g. myapp/index.html"
+             style="flex:1; min-width:220px; background:var(--surface); color:var(--ink);
+                    border:1px solid var(--outline); border-radius:9999px; padding:7px 14px;
+                    font:14px/1.4 var(--font);">
+      <button id="btn-preview-open" class="btn-outline">Open</button>
+      <button id="btn-preview-root" class="btn-outline">Root</button>
+    </div>
+    <iframe id="preview-frame" sandbox="allow-scripts" src="/preview/"
+            style="width:100%; height:380px; border:1px solid var(--divider);
+                   border-radius:12px; margin-top:10px; background:var(--snow);"></iframe>
+    <div class="muted" style="font-size:12px; margin-top:8px">
+      Serves files from the agent workspace (config: <span class="mono">preview_root</span>,
+      else <span class="mono">agent_cwd</span>). The frame is CSP-sandboxed: previewed HTML runs
+      in an isolated origin — no cookies, no panel API access, no top navigation, no form posts.
     </div>
   </div>
 
@@ -335,7 +359,16 @@ function esc(s) {
     (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 
+// per-session CSRF token (fetched from /api/csrf on load): every mutating
+// POST must echo it in an X-CSRF-Token header — the server rejects otherwise
+let CSRF_TOKEN = "";
+
 async function api(path, opts) {
+  if (opts && opts.method === "POST" && path !== "/api/login") {
+    opts = Object.assign({}, opts, {
+      headers: Object.assign({}, opts.headers, { "X-CSRF-Token": CSRF_TOKEN }),
+    });
+  }
   const res = await fetch(path, opts);
   if (res.status === 401 && path !== "/api/login") {
     location.replace("/login");   // session expired / signed out elsewhere
@@ -422,6 +455,7 @@ async function loadStatus() {
 
 function renderConfig(cfg) {
   $("#agent_enabled").checked = !!cfg.agent_enabled;
+  $("#email_images").checked = cfg.email_images !== false;
   $("#terminal_enabled").checked = !!cfg.terminal_enabled;
   $("#agent_approval_mode").value = cfg.agent_approval_mode;
   $("#terminal_approval_mode").value = cfg.terminal_approval_mode;
@@ -621,6 +655,7 @@ $("#auto").addEventListener("change", (ev) => {
 
 // flag controls → POST on change
 $("#agent_enabled").addEventListener("change", (e) => postFlags({agent_enabled: e.target.checked}));
+$("#email_images").addEventListener("change", (e) => postFlags({email_images: e.target.checked}));
 $("#terminal_enabled").addEventListener("change", (e) => postFlags({terminal_enabled: e.target.checked}));
 $("#agent_approval_mode").addEventListener("change", (e) => postFlags({agent_approval_mode: e.target.value}));
 $("#terminal_approval_mode").addEventListener("change", (e) => postFlags({terminal_approval_mode: e.target.value}));
@@ -696,6 +731,27 @@ $("#btn-update").addEventListener("click", async () => {
 // auto-refresh starts ON (the checkbox is checked by default); the toggle
 // in the header can turn it off again
 if ($("#auto").checked) timer = setInterval(refreshAll, 5000);
+
+// project preview: path input -> sandboxed iframe (server adds the CSP
+// sandbox header; the sandbox attribute is belt-and-suspenders)
+function previewUrl(p) {
+  p = String(p || "").trim().replace(/^\/+/, "");
+  return p ? "/preview/" + p.split("/").map(encodeURIComponent).join("/")
+           : "/preview/";
+}
+$("#btn-preview-open").addEventListener("click", () => {
+  $("#preview-frame").src = previewUrl($("#preview-path").value);
+});
+$("#btn-preview-root").addEventListener("click", () => {
+  $("#preview-path").value = "";
+  $("#preview-frame").src = "/preview/";
+});
+$("#preview-path").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("#btn-preview-open").click();
+});
+
+// CSRF token for mutating POSTs (once per page load)
+api("/api/csrf").then((o) => { CSRF_TOKEN = o.csrf || ""; }).catch(() => {});
 
 refreshAll();
 </script>

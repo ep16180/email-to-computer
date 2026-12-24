@@ -8,9 +8,10 @@ sign-in sets an HttpOnly session cookie (24 h, in-memory); failed logins are
 throttled per IP.
 
     GET  /login            sign-in page (served instead of the dashboard)
-    POST /api/login        {"password": "..."} → session cookie
+    POST /api/login        {"password": "..."} → session cookie + CSRF token
     POST /api/logout       drop the session
     GET  /                 the dashboard (requires a session)
+    GET  /api/csrf         the session's CSRF token (required on mutations)
     GET  /api/status       version, backend, daemon process state, counts
     GET  /api/config       effective config (defaults merged), secrets redacted
     GET  /api/sessions     thread -> session state (terminal flags, status)
@@ -18,6 +19,8 @@ throttled per IP.
     GET  /api/daemon       launchd/process state of the daemon
     GET  /api/update/check best-effort latest GitHub release vs. installed
     GET  /api/logs?lines=N tail of the daemon log
+    GET  /preview/<path>   sandboxed live preview of workspace files
+                           (config preview_root, else agent_cwd)
     POST /api/flags        {"key": value, ...} — whitelisted flags only
     POST /api/daemon/{start,stop,restart}   control the daemon
     POST /api/update       git pull --ff-only + pip install (then restart)
@@ -25,7 +28,10 @@ throttled per IP.
 The panel never sends mail and never runs the agent itself. Its mutating
 actions are limited to: writing whitelisted flags to config.json (atomic,
 0600), starting/stopping/restarting the daemon via launchd (or a detached
-loop.py when no service is installed), and applying a git update. Binds
+loop.py when no service is installed), and applying a git update. Every
+mutating POST requires the per-session CSRF token (X-CSRF-Token header).
+/preview serves workspace files with a CSP sandbox header — previewed HTML
+runs scripts in an isolated origin (no cookies, no panel API access). Binds
 127.0.0.1 only unless --host / --tailscale says otherwise.
 
 Usage:
@@ -44,15 +50,17 @@ import argparse
 import hmac
 import json
 import logging
+import mimetypes
 import os
 import secrets
 import subprocess
 import sys
 import threading
 import time
+from html import escape as _html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path.cwd()
@@ -102,6 +110,9 @@ DEFAULTS = {
     "command_token": None,
     "panel_password": None,    # admin-panel login password (used by the panel
                                # only; the daemon ignores this key)
+    "email_images": True,      # daemon: attach validated ```email-image refs
+    "preview_root": "",        # /preview endpoint root (default: agent_cwd)
+    "panel_url": "",           # URL linked from email footers (informational)
 }
 
 # Keys whose values are secrets: the API never returns them raw. The UI gets
@@ -160,6 +171,7 @@ def _as_int(lo, hi):
 EDITABLE_FLAGS = {
     "agent_enabled": _as_bool,
     "terminal_enabled": _as_bool,
+    "email_images": _as_bool,
     "agent_approval_mode": _as_mode,
     "terminal_approval_mode": _as_mode,
     "terminal_approval_timeout": _as_int(5, 86400),
@@ -766,7 +778,7 @@ THROTTLE_LIMIT = 8            # failures per IP ...
 THROTTLE_WINDOW = 60          # ... before a 60s cooldown kicks in
 
 _sessions_lock = threading.Lock()
-_sessions = {}                # token -> issued_at
+_sessions = {}                # token -> {"issued": ts, "csrf": token}
 _throttle_lock = threading.Lock()
 _failures = {}                # ip -> [count, last_ts]
 
@@ -785,24 +797,47 @@ def issue_session():
     token = secrets.token_urlsafe(32)
     now = time.time()
     with _sessions_lock:
-        expired = [t for t, ts in _sessions.items() if now - ts > SESSION_TTL]
+        expired = [t for t, rec in _sessions.items()
+                   if now - rec["issued"] > SESSION_TTL]
         for old in expired:
             del _sessions[old]
-        _sessions[token] = now
+        # every session carries its own CSRF token: mutating POSTs must echo
+        # it back in an X-CSRF-Token header. A sandboxed preview iframe can
+        # neither read it (opaque origin) nor set custom headers without a
+        # preflight, so it can never forge a state-changing request.
+        _sessions[token] = {"issued": now, "csrf": secrets.token_urlsafe(24)}
     return token
 
 
-def session_valid(token):
+def _session_record(token):
+    """The session's record when valid, else None (expired entries dropped)."""
     if not token:
-        return False
+        return None
     with _sessions_lock:
-        issued = _sessions.get(token)
-        if issued is None:
-            return False
-        if time.time() - issued > SESSION_TTL:
+        rec = _sessions.get(token)
+        if rec is None:
+            return None
+        if time.time() - rec["issued"] > SESSION_TTL:
             del _sessions[token]
-            return False
-        return True
+            return None
+        return rec
+
+
+def session_valid(token):
+    return _session_record(token) is not None
+
+
+def session_csrf(token):
+    rec = _session_record(token)
+    return rec["csrf"] if rec else ""
+
+
+def csrf_ok(token, provided):
+    """Timing-safe check of a request's X-CSRF-Token against the session's."""
+    rec = _session_record(token)
+    if not rec or not provided:
+        return False
+    return hmac.compare_digest(rec["csrf"], str(provided))
 
 
 def drop_session(token):
@@ -861,6 +896,121 @@ def session_cookie(token):
 def cleared_cookie():
     return (f"{SESSION_COOKIE}=; Path=/; HttpOnly; "
             f"SameSite=Lax; Max-Age=0")
+
+
+# ---------------------------------------------------------------------------
+# project preview (/preview)
+#
+# Serves files from the agent workspace (config preview_root, else agent_cwd)
+# so HTML projects can be viewed live in the dashboard. Every response is
+# CSP-sandboxed: previewed HTML runs with scripts allowed but in an opaque
+# origin — no cookies, no panel API access (credentialed fetches fail), no
+# top navigation, no form submission. Path containment is enforced after
+# resolve(), so symlink escapes are rejected too. Read-only: no upload, no
+# write, no delete.
+# ---------------------------------------------------------------------------
+
+PREVIEW_MAX_FILE = 10 * 1024 * 1024
+PREVIEW_LIST_LIMIT = 2000
+PREVIEW_CSP = "sandbox allow-scripts"
+
+
+def preview_base(root):
+    """Directory /preview serves: config preview_root, else the agent
+    workspace (agent_cwd). Resolved; None when missing or not a directory."""
+    cfg = read_config_file(root)
+    value = str(cfg.get("preview_root") or "").strip()
+    if not value:
+        value = str(cfg.get("agent_cwd") or "~/email-agent-workspace")
+    try:
+        path = Path(value).expanduser().resolve()
+    except (OSError, ValueError):
+        return None
+    return path if path.is_dir() else None
+
+
+def resolve_preview_path(base, rel):
+    """(Path, None) when `rel` resolves inside base; (None, reason) otherwise.
+    resolve() follows symlinks, so the containment check rejects any target
+    outside base — including '..' walks and symlink escapes."""
+    if "\x00" in rel:
+        return None, "invalid path"
+    try:
+        candidate = (base / rel).resolve()
+    except (OSError, ValueError):
+        return None, "invalid path"
+    if candidate != base and not candidate.is_relative_to(base):
+        return None, "path escapes the preview root"
+    return candidate, None
+
+
+def render_preview_listing(base, target):
+    """Static HTML directory listing for the preview iframe (no scripts)."""
+    def esc(text):
+        return _html_escape(str(text))
+
+    rel = str(target.relative_to(base))
+    rows = []
+    if rel and rel != ".":
+        parent = str(Path(rel).parent)
+        up = "/preview/" + "/".join(quote(seg) for seg in parent.split("/") if seg)
+        rows.append(f'<li><a href="{up or "/preview/"}">↑ ..</a></li>')
+    shown = 0
+    try:
+        children = sorted(target.iterdir(),
+                          key=lambda p: (not p.is_dir(), p.name.lower()))
+    except OSError:
+        children = []
+    for child in children:
+        if child.name.startswith("."):
+            continue
+        shown += 1
+        if shown > PREVIEW_LIST_LIMIT:
+            rows.append('<li class="muted">… more entries omitted</li>')
+            break
+        child_rel = child.relative_to(base)
+        href = "/preview/" + "/".join(quote(seg) for seg in child_rel.parts)
+        try:
+            is_dir = child.is_dir()
+        except OSError:
+            continue
+        if is_dir:
+            meta = '<span class="t">dir</span>'
+        else:
+            try:
+                size = child.stat().st_size
+            except OSError:
+                size = 0
+            kind = child.suffix.lstrip(".").lower() or "file"
+            meta = (f'<span class="t">{esc(kind)}</span>'
+                    f'<span class="s">{size:,} B</span>')
+        rows.append(f'<li><a href="{href}">{esc(child.name)}</a>{meta}</li>')
+    if not rows:
+        rows.append('<li class="muted">(empty)</li>')
+    where = esc(rel) if rel and rel != "." else "/"
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width">'
+        '<title>preview: ' + where + '</title><style>'
+        'body{font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;'
+        'color:#1d1d1f;background:#f5f5f7;margin:0;padding:16px}'
+        'h1{font-size:13px;font-weight:600;color:#6e6e73;margin:0 0 12px}'
+        'ul{list-style:none;margin:0;padding:0}'
+        'li{padding:4px 0;border-bottom:1px solid #e8e8ed;display:flex;'
+        'gap:10px;align-items:baseline}'
+        'a{color:#0066cc;text-decoration:none}a:hover{text-decoration:underline}'
+        '.t{color:#86868b;font-size:11px;margin-left:auto}'
+        '.s{color:#86868b;font-size:11px;min-width:70px;text-align:right}'
+        '.muted{color:#86868b}'
+        '</style></head><body>'
+        '<h1>preview: ' + where + '</h1><ul>' + "".join(rows) + '</ul>'
+        '</body></html>')
+
+
+def _preview_headers():
+    return [("Content-Security-Policy", PREVIEW_CSP),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer")]
 
 
 # ---------------------------------------------------------------------------
@@ -938,9 +1088,65 @@ class PanelHandler(BaseHTTPRequestHandler):
             return
         clear_login_failures(ip)
         log.info("login OK for %s", ip)
-        self._send(200, json.dumps({"ok": True}),
-                   extra_headers=[("Set-Cookie",
-                                   session_cookie(issue_session()))])
+        token = issue_session()
+        self._send(200, json.dumps({"ok": True, "csrf": session_csrf(token)}),
+                   extra_headers=[("Set-Cookie", session_cookie(token))])
+
+    def _preview_error(self, code, message):
+        """Browser-facing error page for /preview (never JSON: this route is
+        loaded inside an iframe)."""
+        body = ('<!doctype html><html><head><meta charset="utf-8"><title>preview</title>'
+                '<style>body{font:13px/1.6 ui-monospace,Menlo,monospace;color:#1d1d1f;'
+                'background:#f5f5f7;padding:24px}</style></head><body><p>'
+                + _html_escape(str(message)) + '</p></body></html>')
+        self._send(code, body, "text/html",
+                   extra_headers=_preview_headers())
+
+    def _handle_preview(self):
+        ip = self._client_ip()
+        base = preview_base(self.root)
+        if base is None:
+            self._preview_error(404, "preview root not configured or missing")
+            return
+        route = urlparse(self.path)
+        rel = unquote(route.path[len("/preview"):]).lstrip("/")
+        target, err = resolve_preview_path(base, rel)
+        if target is None:
+            log.info("preview %r REJECTED (%s) from %s", rel[:200], err, ip)
+            self._preview_error(403 if "escapes" in (err or "") else 404,
+                                err or "not found")
+            return
+        if target.is_dir():
+            # %r: the path comes from a URL — never log it with %s (a
+            # newline in it would forge log lines)
+            log.info("preview listing %r from %s", rel[:200] or "/", ip)
+            self._send(200, render_preview_listing(base, target), "text/html",
+                       extra_headers=_preview_headers())
+            return
+        if not target.is_file():
+            self._preview_error(404, "not found")
+            return
+        try:
+            size = target.stat().st_size
+        except OSError:
+            self._preview_error(404, "not found")
+            return
+        if size > PREVIEW_MAX_FILE:
+            self._preview_error(413, "file exceeds the preview size limit "
+                                     f"({PREVIEW_MAX_FILE // (1024 * 1024)} MB)")
+            return
+        try:
+            data = target.read_bytes()
+        except OSError:
+            self._preview_error(404, "not found")
+            return
+        if target.suffix.lower() in (".html", ".htm"):
+            ctype = "text/html"
+        else:
+            ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        log.info("preview %r from %s: %s (%d bytes)", rel[:200] or "/", ip,
+                 ctype, size)
+        self._send(200, data, ctype, extra_headers=_preview_headers())
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -960,6 +1166,10 @@ class PanelHandler(BaseHTTPRequestHandler):
             elif route in ("/", "/index.html"):
                 html = (HERE / "index.html").read_bytes()
                 self._send(200, html, "text/html")
+            elif route == "/api/csrf":
+                self._json({"csrf": session_csrf(self._cookie(SESSION_COOKIE))})
+            elif route == "/preview" or route.startswith("/preview/"):
+                self._handle_preview()
             elif route == "/api/status":
                 log_path = resolve_log_path(self.root, self.log_path_override)
                 self._json(build_status(self.root, log_path))
@@ -1003,6 +1213,16 @@ class PanelHandler(BaseHTTPRequestHandler):
             return
         if not self._authenticated():
             self._json({"error": "authentication required"}, 401)
+            return
+        # every mutating endpoint requires the session's CSRF token in an
+        # X-CSRF-Token header (login/logout are exempt: logout only drops
+        # the caller's own session, login mints one). This also blocks a
+        # sandboxed preview iframe: its opaque origin cannot read the token
+        # and a simple form post cannot set the header.
+        if not csrf_ok(self._cookie(SESSION_COOKIE),
+                       self.headers.get("X-CSRF-Token")):
+            log.info("POST %s REJECTED (CSRF) from %s", route, self._client_ip())
+            self._json({"error": "CSRF token missing or wrong"}, 403)
             return
         if route in ("/api/daemon/start", "/api/daemon/stop",
                      "/api/daemon/restart"):
@@ -1083,6 +1303,9 @@ def main():
                      "refuses to run without a password (set it, then retry)")
     log.info("panel started: root=%s bind=%s:%d tailscale=%s",
              root, bind_host, args.port, args.tailscale)
+    pbase = preview_base(root)
+    log.info("project preview: %s",
+              pbase or "(disabled — preview root missing)")
     handler = make_handler(root, args.log)
     server = ThreadingHTTPServer((bind_host, args.port), handler)
     print(f"admin panel: http://{bind_host}:{args.port}  (root={root})",
