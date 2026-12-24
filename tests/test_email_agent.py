@@ -3892,6 +3892,90 @@ if _panel_path.exists():
         check("config_view: no token -> not set, None value",
               _view2["command_token_set"] is False
               and _view2["command_token"] is None)
+
+    # --- daemon control: dry-run plans (monkeypatched → zero subprocess,
+    #     and nothing is ever executed: dry_run returns before the exec loop) ---
+    import shutil
+    _orig_ctl = (admin_panel._plist_path, admin_panel._service_loaded,
+                 admin_panel._loop_pids)
+    try:
+        admin_panel._service_loaded = lambda: False
+        admin_panel._loop_pids = lambda root: []
+        with tempfile.TemporaryDirectory() as tdD:
+            droot = Path(tdD)
+            tgt = f"gui/{admin_panel._uid()}/com.user.email-agent"
+            ok, msg, planned = admin_panel.run_daemon_action("bogus", droot, True)
+            check("daemon: unknown action rejected",
+                  ok is False and planned == [], msg)
+            ok, msg, planned = admin_panel.run_daemon_action("stop", droot, True)
+            check("daemon: stop plans a launchd bootout",
+                  ok and planned == [["launchctl", "bootout", tgt]], str(planned))
+            plist = droot / "svc.plist"
+            plist.write_text("x")
+            admin_panel._plist_path = lambda: plist
+            ok, msg, planned = admin_panel.run_daemon_action("start", droot, True)
+            check("daemon: start (plist) plans bootstrap",
+                  ok and planned == [["launchctl", "bootstrap",
+                                      f"gui/{admin_panel._uid()}", str(plist)]],
+                  str(planned))
+            admin_panel._plist_path = lambda: droot / "no.plist"
+            ok, msg, planned = admin_panel.run_daemon_action("start", droot, True)
+            check("daemon: start (no plist) plans a detached spawn",
+                  ok and planned == [["spawn", "loop.py"]], str(planned))
+            admin_panel._service_loaded = lambda: True
+            ok, msg, planned = admin_panel.run_daemon_action("restart", droot, True)
+            check("daemon: restart (loaded) plans kickstart -k",
+                  ok and planned == [["launchctl", "kickstart", "-k", tgt]],
+                  str(planned))
+    finally:
+        (admin_panel._plist_path, admin_panel._service_loaded,
+         admin_panel._loop_pids) = _orig_ctl
+
+    # --- version comparison (pure) ---
+    check("version_key parses v1.5.0 / 1.2",
+          admin_panel._version_key("v1.5.0") == (1, 5, 0)
+          and admin_panel._version_key("1.2") == (1, 2))
+    check("version_key rejects junk", admin_panel._version_key("abc") is None)
+
+    # --- update against a throwaway LOCAL git repo (no network, no daemon) ---
+    if shutil.which("git"):
+        def _g(*a):
+            return subprocess.run(["git", *a], capture_output=True, text=True)
+        with tempfile.TemporaryDirectory() as tdU:
+            uroot = Path(tdU)
+            remote = uroot / "remote.git"
+            _g("init", "--bare", "-q", str(remote))
+            work = uroot / "work"
+            work.mkdir()
+            _g("init", "-q", str(work))
+            for kv in ("user.email=t@example.com", "user.name=tester"):
+                _g("-C", str(work), "config", kv)
+            _g("-C", str(work), "remote", "add", "origin", str(remote))
+            (work / "a.txt").write_text("a")
+            _g("-C", str(work), "add", "a.txt")
+            _g("-C", str(work), "commit", "-qm", "init")
+            _g("-C", str(work), "push", "-qu", "origin", "HEAD")
+            # no requirements.txt in the repo → the pip step is skipped
+            ok, msg, _ = admin_panel.run_update(work)
+            check("update: clean tree, already up to date",
+                  ok and "up to date" in msg, msg)
+            (work / "a.txt").write_text("dirty")
+            ok, msg, _ = admin_panel.run_update(work)
+            check("update: dirty tree refused",
+                  (not ok) and "not clean" in msg, msg)
+            (work / "a.txt").write_text("a")
+            work2 = uroot / "work2"
+            _g("clone", "-q", str(remote), str(work2))
+            for kv in ("user.email=t@example.com", "user.name=tester"):
+                _g("-C", str(work2), "config", kv)
+            (work2 / "b.txt").write_text("b")
+            _g("-C", str(work2), "add", "b.txt")
+            _g("-C", str(work2), "commit", "-qm", "second")
+            _g("-C", str(work2), "push", "-q", "origin", "HEAD")
+            ok, msg, _ = admin_panel.run_update(work)
+            check("update: new remote commit applied + restart advised",
+                  ok and "restart the daemon" in msg and (work / "b.txt").exists(),
+                  msg)
 else:
     print("  (admin/panel.py absent — skipping panel redaction tests)")
 

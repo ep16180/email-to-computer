@@ -494,17 +494,23 @@ python admin/panel.py --root <dir>    # serve a different install's data
 python admin/panel.py --port 9000     # change the port
 ```
 
-- **Read-mostly:** never sends mail, never runs the agent, never starts or
-  stops the daemon. Flag toggles write `config.json` (0600) and take effect
-  the next time the daemon starts.
+- **Never touches mail or the agent itself.** Its actions are limited to:
+  writing whitelisted flags to `config.json` (0600, effective on the next
+  daemon start); **starting / stopping / restarting the daemon** via launchd
+  (or a detached `loop.py` when no service plist is installed); and applying
+  a **git update** (`git pull --ff-only` + `pip install -r requirements.txt`,
+  then restart to run the new code).
 - **Secrets are redacted:** `command_token` is shown as a mask + length hint
   (`•••••••••• (N chars)`), never raw, in the API and the UI.
 - **Tailnet-only binding:** `--tailscale` binds to the Tailscale IP so only
   your tailnet can reach it (WireGuard-encrypted); the LAN is not exposed.
-  The daemon state dot is detected from the process list, so the panel works
-  with the daemon stopped.
+  Daemon state is detected from the process list + launchd, so the panel
+  works with the daemon stopped.
 
-The panel is a rough draft and is not started by the daemon or any service.
+The panel is a rough draft. The daemon-control and update buttons are
+confirm-guarded in the UI; the underlying actions are dry-runnable
+(`run_daemon_action(..., dry_run=True)` / `run_update(..., dry_run=True)`)
+for testing.
 
 ## Project layout
 

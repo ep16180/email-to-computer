@@ -9,13 +9,18 @@ read the daemon's state files directly:
     GET  /api/config       effective config (defaults merged), token masked
     GET  /api/sessions     thread -> session state (terminal flags, status)
     GET  /api/approvals    pending approval requests in approvals/
+    GET  /api/daemon       launchd/process state of the daemon
+    GET  /api/update/check best-effort latest GitHub release vs. installed
     GET  /api/logs?lines=N tail of the daemon log
     POST /api/flags        {"key": value, ...} — whitelisted flags only
+    POST /api/daemon/{start,stop,restart}   control the daemon
+    POST /api/update       git pull --ff-only + pip install (then restart)
 
-Deliberately read-mostly: the panel never sends mail, never runs the agent,
-and never starts or stops the daemon. Flag changes are written to
-config.json (atomically, 0600) and take effect the next time the daemon
-starts. Binds 127.0.0.1 only unless --host says otherwise.
+The panel never sends mail and never runs the agent itself. Its mutating
+actions are limited to: writing whitelisted flags to config.json (atomic,
+0600), starting/stopping/restarting the daemon via launchd (or a detached
+loop.py when no service is installed), and applying a git update. Binds
+127.0.0.1 only unless --host / --tailscale says otherwise.
 
 Usage:
     python admin/panel.py [--port 8760] [--root <project-dir>] [--log <path>]
@@ -324,13 +329,22 @@ def build_status(root, log_path=None):
         version = "?"
     cfg = read_config_file(root)
     processes = daemon_processes(root)
+    here = [p for p in processes if p["is_this_install"]]
+    loaded = _service_loaded()
     return {
         "version": version,
         "backend": str(cfg.get("agent", DEFAULTS["agent"])),
         "agent_cwd": str(cfg.get("agent_cwd", DEFAULTS["agent_cwd"])),
-        "daemon_running": any(p["is_this_install"] for p in processes),
+        "daemon_running": bool(here) or loaded,
         "other_loop_processes": [p for p in processes if not p["is_this_install"]],
         "processes": processes,
+        "daemon": {
+            "service_label": SERVICE_LABEL,
+            "plist_exists": _plist_path().exists(),
+            "service_loaded": loaded,
+            "running": bool(here) or loaded,
+            "pids": [p["pid"] for p in here],
+        },
         "counts": {
             "sessions": len(read_sessions(root)),
             "approvals": len(read_approvals(root)),
@@ -367,6 +381,250 @@ def write_flags(root, patch):
         handle.write("\n")
     os.replace(tmp, path)
     return changes, None
+
+
+# ---------------------------------------------------------------------------
+# daemon control + update
+#
+# These are the only mutating system actions the panel offers. They prefer
+# launchd (the daemon's supervisor) and fall back to a detached loop.py
+# process when no service plist is installed. Every action is dry-runnable
+# (returns the planned commands without executing) so tests can verify the
+# logic without ever starting the daemon.
+# ---------------------------------------------------------------------------
+
+SERVICE_LABEL = "com.user.email-agent"
+
+
+def _uid():
+    try:
+        return os.getuid()
+    except AttributeError:
+        return 501
+
+
+def _plist_path():
+    return Path.home() / "Library" / "LaunchAgents" / f"{SERVICE_LABEL}.plist"
+
+
+def _run(cmd, cwd=None, timeout=30):
+    """subprocess.run that returns None instead of raising on OSError."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout, cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _service_loaded():
+    """True when the launchd service is loaded in this user's gui domain."""
+    result = _run(["launchctl", "print", f"gui/{_uid()}/{SERVICE_LABEL}"])
+    return bool(result) and result.returncode == 0
+
+
+def _loop_pids(root):
+    return [p["pid"] for p in daemon_processes(root) if p["is_this_install"]]
+
+
+def daemon_status(root):
+    root = Path(root)
+    pids = _loop_pids(root)
+    loaded = _service_loaded()
+    return {
+        "service_label": SERVICE_LABEL,
+        "plist_exists": _plist_path().exists(),
+        "service_loaded": loaded,
+        "running": bool(pids) or loaded,
+        "pids": pids,
+    }
+
+
+def _spawn_loop(root):
+    """Fallback start (no launchd plist): run loop.py detached in its own
+    session so it survives, logging to agent.log like the service does."""
+    root = Path(root)
+    py = root / ".venv" / "bin" / "python"
+    if not py.exists():
+        py = Path(sys.executable)
+    env = dict(os.environ)
+    env["PATH"] = (f"{Path.home()}/.opencode/bin:/opt/homebrew/bin:"
+                   f"/usr/local/bin:/usr/bin:/bin")
+    with open(root / "agent.log", "ab") as log:
+        subprocess.Popen([str(py), "loop.py"], cwd=str(root), env=env,
+                         stdout=log, stderr=log, start_new_session=True)
+
+
+def _kill_pids(pids):
+    for pid in pids:
+        try:
+            os.kill(pid, 15)  # SIGTERM: the daemon has cleanup to do
+        except OSError:
+            pass
+
+
+def run_daemon_action(action, root, dry_run=False):
+    """start / stop / restart the daemon. Returns (ok, message, planned).
+
+    `planned` is the list of commands that would run (or did run); with
+    dry_run=True nothing is executed. launchd is preferred; a detached
+    loop.py process is the fallback when no service plist exists.
+    """
+    root = Path(root)
+    if action not in ("start", "stop", "restart"):
+        return False, f"unknown action {action!r}", []
+    domain = f"gui/{_uid()}"
+    target = f"{domain}/{SERVICE_LABEL}"
+    plist = _plist_path()
+    running = bool(_loop_pids(root)) or _service_loaded()
+
+    if action == "start" and running:
+        return True, "daemon already running", []
+
+    # ---- plan ----
+    if action == "start":
+        mode = "launchd" if plist.exists() else "process"
+        planned = ([["launchctl", "bootstrap", domain, str(plist)]]
+                   if mode == "launchd" else [["spawn", "loop.py"]])
+    elif action == "stop":
+        mode, planned = "launchd", [["launchctl", "bootout", target]]
+    else:  # restart
+        if _service_loaded():
+            mode = "launchd"
+            planned = [["launchctl", "kickstart", "-k", target]]
+        elif plist.exists():
+            mode = "launchd"
+            planned = [["launchctl", "bootout", target],
+                       ["launchctl", "bootstrap", domain, str(plist)]]
+        else:
+            mode = "process"
+            planned = [["kill", "loop.py"], ["spawn", "loop.py"]]
+
+    if dry_run:
+        return True, "dry-run", planned
+
+    # ---- process fallback ----
+    if mode == "process":
+        if action == "stop":
+            pids = _loop_pids(root)
+            _kill_pids(pids)
+            return True, ("stopped" if pids else "not running"), planned
+        _kill_pids(_loop_pids(root))
+        time.sleep(1)
+        try:
+            _spawn_loop(root)
+        except OSError as exc:
+            return False, f"spawn failed: {exc}", planned
+        time.sleep(1)
+        word = "started" if action == "start" else "restarted"
+        ok = bool(_loop_pids(root))
+        return ok, (word if ok else f"{word}; not detected yet — check agent.log"), planned
+
+    # ---- launchd ----
+    for cmd in planned:
+        result = _run(cmd, timeout=30)
+        if result is None:
+            return False, f"{' '.join(cmd)} failed to run", planned
+        if result.returncode != 0 and action != "stop":
+            # bootout of an already-unloaded service is expected; anything
+            # else on start/restart is a real failure
+            err = (result.stderr or result.stdout).strip()[:160]
+            return False, f"{' '.join(cmd)}: {err}", planned
+    if action == "stop":
+        time.sleep(0.5)
+        _kill_pids(_loop_pids(root))  # belt-and-braces after bootout
+        return True, "stopped", planned
+    time.sleep(1)
+    if action == "start":
+        ok = bool(_loop_pids(root)) or _service_loaded()
+        return ok, ("started" if ok else "start issued; not detected yet — check agent.log"), planned
+    return True, "restarted", planned
+
+
+# ---------------------------------------------------------------------------
+# update (mirrors core/version.py: clean-tree guard, ff-only pull, deps)
+# ---------------------------------------------------------------------------
+
+
+def _update_repo(root):
+    return str(read_config_file(root).get("update_repo")
+               or "ep16180/email-to-computer")
+
+
+def _version_key(text):
+    nums = []
+    for piece in str(text or "").strip().lstrip("vV").split("-")[0].split("."):
+        if not piece.isdigit():
+            return None
+        nums.append(int(piece))
+    return tuple(nums) if nums else None
+
+
+def check_latest_release(root, timeout=8):
+    """Best-effort: (current, latest, available) against the GitHub releases
+    feed. `available` is None when the check or comparison fails (offline)."""
+    import urllib.request
+    current, latest = None, None
+    version_file = Path(root) / "VERSION"
+    if version_file.exists():
+        current = version_file.read_text().strip() or None
+    try:
+        request = urllib.request.Request(
+            f"https://api.github.com/repos/{_update_repo(root)}/releases/latest",
+            headers={"User-Agent": "admin-panel",
+                     "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            latest = str(json.loads(response.read().decode())
+                         .get("tag_name") or "").strip() or None
+    except Exception:
+        latest = None
+    available = None
+    if latest and current:
+        key_new, key_cur = _version_key(latest), _version_key(current)
+        if key_new and key_cur:
+            available = key_new > key_cur
+    return {"current": current, "latest": latest, "available": available,
+            "repo": _update_repo(root)}
+
+
+def run_update(root, dry_run=False):
+    """Apply an update in place: clean-tree guard, `git pull --ff-only`,
+    then pip install of the updated requirements.txt with the daemon's venv.
+    Returns (ok, message, planned). The daemon must be restarted to run the
+    new code (the panel's Restart button, or launchd KeepAlive)."""
+    root = Path(root)
+    venv_py = root / ".venv" / "bin" / "python"
+    if not venv_py.exists():
+        venv_py = Path(sys.executable)
+    requirements = root / "requirements.txt"
+    planned = [
+        ["git", "-C", str(root), "status", "--porcelain"],
+        ["git", "-C", str(root), "pull", "--ff-only"],
+    ]
+    if requirements.exists():
+        planned.append([str(venv_py), "-m", "pip", "install", "-q",
+                        "-r", str(requirements)])
+    if dry_run:
+        return True, "dry-run", planned
+
+    status = _run(planned[0], timeout=30)
+    if status is None:
+        return False, "git is not available", planned
+    if status.stdout.strip():
+        return False, ("working tree not clean; refusing to update "
+                       "(commit or stash local changes first)"), planned
+    pull = _run(planned[1], timeout=120)
+    if pull is None or pull.returncode != 0:
+        err = (pull.stderr or pull.stdout).strip()[:200] if pull else "git failed"
+        return False, f"git pull failed: {err}", planned
+    changed = "Already up to date" not in (pull.stdout or "")
+    if requirements.exists():
+        pip = _run(planned[2], timeout=600)
+        if pip is None or pip.returncode != 0:
+            err = (pip.stderr or pip.stdout).strip()[:200] if pip else "pip failed"
+            return False, f"pip install failed: {err}", planned
+    message = ("updated — restart the daemon to apply" if changed
+               else "already up to date")
+    return True, message, planned
 
 
 def tailscale_ipv4():
@@ -454,6 +712,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self._json({"sessions": read_sessions(self.root)})
             elif route == "/api/approvals":
                 self._json({"approvals": read_approvals(self.root)})
+            elif route == "/api/daemon":
+                self._json(daemon_status(self.root))
+            elif route == "/api/update/check":
+                self._json(check_latest_release(self.root))
             elif route == "/api/logs":
                 query = parse_qs(parsed.query)
                 try:
@@ -471,7 +733,20 @@ class PanelHandler(BaseHTTPRequestHandler):
             self._json({"error": f"server error: {exc}"}, 500)
 
     def do_POST(self):
-        if urlparse(self.path).path != "/api/flags":
+        route = urlparse(self.path).path
+        if route in ("/api/daemon/start", "/api/daemon/stop",
+                     "/api/daemon/restart"):
+            action = route.rsplit("/", 1)[1]
+            ok, message, planned = run_daemon_action(action, self.root)
+            # always 200: the endpoint ran; the outcome is in ok/message
+            self._json({"ok": ok, "action": action, "message": message,
+                        "status": daemon_status(self.root)})
+            return
+        if route == "/api/update":
+            ok, message, planned = run_update(self.root)
+            self._json({"ok": ok, "message": message})
+            return
+        if route != "/api/flags":
             self._json({"error": "not found"}, 404)
             return
         try:
@@ -537,8 +812,9 @@ def main():
         dns_name = tailscale_dns_name()
         if dns_name:
             print(f"magic dns:   http://{dns_name}:{args.port}", flush=True)
-    print("read-mostly: never sends mail, never runs the agent, "
-          "never starts/stops the daemon. Ctrl-C to stop.", flush=True)
+    print("actions: config flags, daemon start/stop/restart (launchd), "
+          "git update. Never sends mail, never runs the agent. "
+          "Ctrl-C to stop.", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

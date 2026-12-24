@@ -91,6 +91,10 @@
     border-radius: 6px; padding: 4px 12px; font-size: 13px; cursor: pointer;
   }
   button:hover { border-color: var(--muted); }
+  button.btn-green { border-color: var(--green); color: var(--green); }
+  button.btn-red { border-color: var(--red); color: var(--red); }
+  button.btn-blue { border-color: var(--blue); color: var(--blue); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
   .empty { color: var(--muted); font-style: italic; padding: 8px 0; }
   details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
   #toast {
@@ -181,6 +185,33 @@
         <input type="number" id="poll_seconds" min="2" max="3600" step="1">
       </div>
     </div>
+    <div class="card">
+      <h3>⚙️ Daemon</h3>
+      <div class="row">
+        <label>Status</label>
+        <span id="daemon-state" class="badge gray">…</span>
+      </div>
+      <div class="row" style="gap:8px; flex-wrap:wrap">
+        <button id="btn-start" class="btn-green">▶ Start</button>
+        <button id="btn-stop" class="btn-red">■ Stop</button>
+        <button id="btn-restart">↻ Restart</button>
+      </div>
+      <div class="muted" style="font-size:12px; margin-top:6px">
+        launchd: <span id="daemon-svc" class="mono">…</span>
+      </div>
+    </div>
+  </div>
+
+  <h2>Update</h2>
+  <div class="panel">
+    <div class="row" style="gap:14px; flex-wrap:wrap">
+      <span>Running <span id="cur-version" class="mono">…</span></span>
+      <span>Latest <span id="latest-version" class="mono">…</span></span>
+      <span class="spacer"></span>
+      <button id="btn-check">Check for updates</button>
+      <button id="btn-update" class="btn-blue">⬆ Update now</button>
+    </div>
+    <div id="update-msg" class="muted" style="font-size:12px; margin-top:8px"></div>
   </div>
 
   <div class="grid2">
@@ -222,8 +253,9 @@
   </div>
 
   <footer>
-    Panel is read-mostly: it never sends mail, never runs the agent, never starts/stops the daemon.
-    Daemon state is detected from the process list. Rough draft — v1.5.0.
+    The panel never sends mail and never runs the agent itself. Its actions: write config flags,
+    start/stop/restart the daemon (launchd), and apply a git update. Daemon state is detected from
+    the process list + launchd. Rough draft — v1.5.0.
   </footer>
 </main>
 
@@ -309,6 +341,20 @@ async function loadStatus() {
   }
   dot.title = s.processes.map((p) => `PID ${p.pid} cwd=${p.cwd || "?"}`).join("\n");
   $("#log-path").textContent = s.log_path || "(no log file found)";
+  // daemon control card
+  const d = s.daemon || {};
+  const dstate = $("#daemon-state");
+  if (d.running) {
+    dstate.className = "badge green";
+    dstate.textContent = "running" + (d.pids && d.pids.length ? " (PID " + d.pids.join(", ") + ")" : "");
+  } else {
+    dstate.className = "badge red";
+    dstate.textContent = "stopped";
+  }
+  const svc = [d.plist_exists ? "plist installed" : "no plist",
+               d.service_loaded ? "service loaded" : "service not loaded"];
+  $("#daemon-svc").textContent = svc.join(" · ");
+  $("#cur-version").textContent = "v" + s.version;
 }
 
 function renderConfig(cfg) {
@@ -448,6 +494,67 @@ for (const id of ["terminal_approval_timeout", "poll_seconds"]) {
     else refreshAll();
   });
 }
+
+// ---- daemon control (start / stop / restart) — confirm + status ----
+const DAEMON_NOTES = {
+  start: "START the email daemon? It will begin polling Gmail.",
+  stop: "STOP the email daemon? It will stop polling Gmail.",
+  restart: "RESTART the email daemon?",
+};
+async function daemonAction(action) {
+  if (!confirm(DAEMON_NOTES[action])) return;
+  const btn = $("#btn-" + action);
+  btn.disabled = true;
+  toast(action + "…");
+  try {
+    const out = await api(`/api/daemon/${action}`, {method: "POST"});
+    if (out.ok) toast(`${action}: ${out.message}`);
+    else toast(`${action} failed: ${out.message}`, true);
+    refreshAll();
+  } catch (e) {
+    toast(`${action} failed: ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+$("#btn-start").addEventListener("click", () => daemonAction("start"));
+$("#btn-stop").addEventListener("click", () => daemonAction("stop"));
+$("#btn-restart").addEventListener("click", () => daemonAction("restart"));
+
+// ---- update: check latest release, then apply (git pull + pip install) ----
+async function checkUpdate() {
+  $("#update-msg").textContent = "checking GitHub…";
+  try {
+    const out = await api("/api/update/check");
+    $("#latest-version").textContent = out.latest || "(unknown)";
+    let msg;
+    if (out.available === true) msg = `Update available: ${out.latest} (running v${out.current}). Click "Update now" to apply.`;
+    else if (out.available === false) msg = "Up to date.";
+    else msg = "Could not compare versions (offline or rate-limited).";
+    $("#update-msg").textContent = msg;
+  } catch (e) {
+    $("#update-msg").textContent = "check failed: " + e.message;
+  }
+}
+$("#btn-check").addEventListener("click", checkUpdate);
+$("#btn-update").addEventListener("click", async () => {
+  if (!confirm("Update the daemon code now?\n\nRuns in the install directory:\n  git pull --ff-only\n  pip install -r requirements.txt\n\nThe daemon must be restarted afterwards to run the new code.")) return;
+  const btn = $("#btn-update");
+  btn.disabled = true;
+  $("#update-msg").textContent = "updating (git pull + pip install)…";
+  try {
+    const out = await api("/api/update", {method: "POST"});
+    $("#update-msg").textContent = out.message;
+    if (out.ok) toast("update: " + out.message);
+    else toast("update failed: " + out.message, true);
+    refreshAll();
+  } catch (e) {
+    $("#update-msg").textContent = "update failed: " + e.message;
+    toast("update failed: " + e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 refreshAll();
 </script>
