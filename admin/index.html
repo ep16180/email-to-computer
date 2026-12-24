@@ -125,6 +125,7 @@
   .lg-err { color: var(--red-ink); font-weight: 600; }
   .lg-debug { color: var(--muted-ink); }
   .lg-thread, .lg-str { color: var(--secondary); }
+  .lg-agent { color: #8944AB; }  /* Apple systemPurple ink: agent output */
   /* buttons: ghost by default; outline = Apple's blue "Shop iPhone" pill;
      primary = filled vivid blue; danger = red outline (destructive) */
   button {
@@ -527,10 +528,11 @@ async function loadLogs() {
 }
 
 /* ---- log color coding (togglable, on by default) ----
-   Color 1 timestamp (muted), color 2 level (green/orange/red), color 3
-   thread ids + quoted strings (accent blue), tracebacks/errors in red.
-   Every fragment is escaped BEFORE any span is inserted, so log content
-   (subjects, addresses, tool output) can never inject markup. */
+   timestamp yellow, level green/orange/red, thread ids + quoted strings
+   accent blue, agent output ("agent>" records and their continuation
+   lines) Apple purple, tracebacks/errors red. Every fragment is escaped
+   BEFORE any span is inserted, so log content (subjects, addresses, tool
+   output) can never inject markup. */
 const LOG_COLOR_KEY = "panelLogColors";
 let lastLogText = "";
 
@@ -539,31 +541,40 @@ function logColorOn() {
   catch (e) { return true; }
 }
 
-function colorizeLine(line) {
-  const m = line.match(
-    /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})\s+(INFO|WARNING|WARN|ERROR|CRITICAL|DEBUG)\b(.*)$/);
-  if (m) {
-    const lvl = m[2];
-    const cls = lvl === "INFO" ? "lg-info"
-      : (lvl === "DEBUG" ? "lg-debug"
-        : (lvl.indexOf("WARN") === 0 ? "lg-warn" : "lg-err"));
-    let rest = esc(m[3]);
-    rest = rest.replace(/\(thread\s+[0-9a-fA-F]+\)/g,
-      (s) => `<span class="lg-thread">${s}</span>`);
-    rest = rest.replace(/&#39;[^<]*&#39;/g,
-      (s) => `<span class="lg-str">${s}</span>`);
-    return `<span class="lg-ts">${esc(m[1])}</span> ` +
-           `<span class="${cls}">${esc(lvl)}</span>${rest}`;
-  }
-  if (/^Traceback \(most recent call last\):/.test(line) ||
-      /^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):/.test(line)) {
-    return `<span class="lg-err">${esc(line)}</span>`;
-  }
-  return esc(line);
-}
-
 function colorizeLog(text) {
-  return text.split("\n").map(colorizeLine).join("\n");
+  /* stateful: an "agent>" record starts a purple block that also covers its
+     untimestamped continuation lines (multi-line agent output), until the
+     next timestamped log record */
+  let inAgent = false;
+  return text.split("\n").map((line) => {
+    const m = line.match(
+      /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})\s+(INFO|WARNING|WARN|ERROR|CRITICAL|DEBUG)\b(.*)$/);
+    if (m) {
+      const lvl = m[2];
+      const cls = lvl === "INFO" ? "lg-info"
+        : (lvl === "DEBUG" ? "lg-debug"
+          : (lvl.indexOf("WARN") === 0 ? "lg-warn" : "lg-err"));
+      const head = `<span class="lg-ts">${esc(m[1])}</span> ` +
+                   `<span class="${cls}">${esc(lvl)}</span>`;
+      if (/^\s*agent>/.test(m[3])) {
+        inAgent = true;
+        return head + `<span class="lg-agent">${esc(m[3])}</span>`;
+      }
+      inAgent = false;
+      let rest = esc(m[3]);
+      rest = rest.replace(/\(?thread\s+[0-9a-fA-F]{8,}\)?/g,
+        (s) => `<span class="lg-thread">${s}</span>`);
+      rest = rest.replace(/&#39;[^<]*&#39;/g,
+        (s) => `<span class="lg-str">${s}</span>`);
+      return head + rest;
+    }
+    if (inAgent) return `<span class="lg-agent">${esc(line)}</span>`;
+    if (/^Traceback \(most recent call last\):/.test(line) ||
+        /^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):/.test(line)) {
+      return `<span class="lg-err">${esc(line)}</span>`;
+    }
+    return esc(line);
+  }).join("\n");
 }
 
 function renderLogs(lines) {
