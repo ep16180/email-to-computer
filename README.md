@@ -113,6 +113,8 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `from_address` | `null` | Optional explicit `From:` header. Leave `null` and Gmail uses the authenticated mailbox. |
 | `poll_seconds` | `10` | Poll interval. Even 5s is negligible against Gmail API quota (see below). |
 | `agent` | `"qwen"` | `"qwen"` \| `"opencode"` — which CLI backend runs the agent. See [Agent backends](#agent-backends). |
+| `agent_enabled` | `true` | `false` disables agent execution entirely — normal messages get a notice instead of an agent run (reply commands still work locally). |
+| `terminal_enabled` | `true` | `false` disables terminal mode entirely — `/terminal enter` is refused and terminal commands never run, even for threads already in terminal mode. |
 | `agent_cwd` | `~/email-agent-workspace` | Working directory for agent runs. |
 | `permission_mode` | `bypass_permissions` | qwen permission mode for headless runs. See [Security](#security). |
 | `qwen_bin` | `qwen` | Path/name of the qwen binary (resolved via `PATH`). |

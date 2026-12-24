@@ -17,6 +17,7 @@ import uuid
 
 from agents import terminal, tui, ui
 from core import gmail, runstate, sessions
+from core.config import TERMINAL_ENABLED
 
 log = logging.getLogger("email-agent")
 
@@ -431,9 +432,16 @@ def _terminal(ctx, args):
         return tui.render_plain_notice(
             f"unknown target {words[0]!r} — usage: "
             "/terminal [enter|exit|status] [-nc|-yc]")
+    if verb == "enter" and not TERMINAL_ENABLED:
+        return tui.render_plain_notice(
+            "terminal commands are disabled by config (terminal_enabled: false)")
     info = sessions.session_info(ctx.thread_sessions.get(ctx.thread_id))
     on = bool(info.get("terminal"))
     if verb == "status":
+        if not TERMINAL_ENABLED:
+            return tui.render_plain_notice(
+                "terminal commands are disabled by config "
+                f"(terminal_enabled: false). current mode: {'terminal' if on else 'agent'}")
         return tui.render_terminal_status(on, bool(info.get("terminal_bare")))
     if verb == "exit":
         if not on:

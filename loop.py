@@ -168,6 +168,10 @@ def main():
         log.info("terminal_approval_mode=%s: every terminal command needs an email "
                  "YES (reply window %ss, fail-closed on timeout)",
                  config.TERMINAL_APPROVAL_MODE, config.TERMINAL_APPROVAL_TIMEOUT)
+    if not config.AGENT_ENABLED:
+        log.warning("agent_enabled=false: normal messages will not run the agent")
+    if not config.TERMINAL_ENABLED:
+        log.warning("terminal_enabled=false: /terminal commands are disabled")
     while True:
         try:
             poll_once(svc, labels, thread_sessions, backend)

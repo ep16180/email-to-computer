@@ -33,6 +33,8 @@ DEFAULTS = {
     "from_address": None,        # optional; Gmail fills the authenticated sender if unset
     "poll_seconds": 10,
     "agent": "qwen",             # qwen | opencode — which CLI backend runs the agent
+    "agent_enabled": True,       # false: normal messages get a notice, no agent run
+    "terminal_enabled": True,    # false: /terminal enter refused, commands never run
     "agent_cwd": "~/email-agent-workspace",
     "permission_mode": "bypass_permissions",
     "qwen_bin": "qwen",
@@ -122,6 +124,8 @@ CFG = load_config()
 ALLOWED_SENDERS = {str(s).lower() for s in CFG["allowed_senders"] if "@" in str(s)}
 FROM_ADDRESS = CFG.get("from_address")
 AGENT = str(CFG["agent"]).lower()
+AGENT_ENABLED = _as_bool(CFG["agent_enabled"])
+TERMINAL_ENABLED = _as_bool(CFG["terminal_enabled"])
 POLL_SECONDS = int(CFG["poll_seconds"])
 AGENT_CWD = os.path.expanduser(str(CFG["agent_cwd"]))
 PERMISSION_MODE = str(CFG["permission_mode"])

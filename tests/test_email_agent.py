@@ -3428,6 +3428,9 @@ check("message_has_token rejects missing",
 check("approval modes default off",
       core_config.DEFAULTS["agent_approval_mode"] == "off"
       and core_config.DEFAULTS["terminal_approval_mode"] == "off")
+check("agent/terminal enabled by default",
+      core_config.DEFAULTS["agent_enabled"] is True
+      and core_config.DEFAULTS["terminal_enabled"] is True)
 with tempfile.TemporaryDirectory() as tdL:
     orig_cfg_file = core_config.CONFIG_FILE
     core_config.CONFIG_FILE = Path(tdL) / "config.json"
@@ -3574,6 +3577,41 @@ with tempfile.TemporaryDirectory() as tdS:
         r, _ = run_sec_cmd("/terminal exit", "t-B", tsB)
         check("exit banner badge shows agent mode",
               len(r) == 1 and "[agent mode]" in r[0][1], str(r)[:250])
+
+        # kill switches: agent_enabled / terminal_enabled
+        orig_agent_en = dispatch.AGENT_ENABLED
+        orig_term_en = dispatch.TERMINAL_ENABLED
+        orig_cmd_en = cmd_mod.TERMINAL_ENABLED
+        dispatch.AGENT_ENABLED = False
+        dispatch.TERMINAL_ENABLED = False
+        cmd_mod.TERMINAL_ENABLED = False
+        try:
+            tsD = {}
+            TermBackend.RAN = []
+            r, svcD = run_sec_cmd("do a task", "t-D", tsD)
+            check("agent disabled: no agent run", TermBackend.RAN == [],
+                  str(TermBackend.RAN))
+            check("agent disabled: notice replied",
+                  any("agent_enabled: false" in b for _, b in r), str(r)[:200])
+            r, svcD = run_sec_cmd("/status", "t-D", tsD)
+            check("commands still work when agent disabled",
+                  any("mode:" in b for _, b in r), str(r)[:200])
+            r, svcD = run_sec_cmd("/terminal", "t-D", tsD)
+            check("terminal disabled: enter refused",
+                  any("terminal_enabled: false" in b for _, b in r)
+                  and "t-D" not in tsD, str(r)[:200])
+            tsE = {"t-E2": core_sessions.new_entry("ses_x", "x")}
+            tsE["t-E2"]["terminal"] = True
+            marker2 = Path(tdS) / "pwned2"
+            r, svcE2 = run_sec_cmd(f"touch {marker2}", "t-E2", tsE)
+            check("terminal disabled: command never executed",
+                  not marker2.exists()
+                  and any("terminal_enabled: false" in b for _, b in r),
+                  str(r)[:200])
+        finally:
+            dispatch.AGENT_ENABLED = orig_agent_en
+            dispatch.TERMINAL_ENABLED = orig_term_en
+            cmd_mod.TERMINAL_ENABLED = orig_cmd_en
     finally:
         core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfS, orig_sfS
 core_gmail.send_reply = orig_send_sec

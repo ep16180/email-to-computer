@@ -56,13 +56,13 @@ from email.utils import parseaddr
 from agents import commands, progress, terminal, tui, ui
 from agents.approvals import ApprovalsManager
 from core import gmail, parse, pending, runstate, sessions, version
-from core.config import (ALLOWED_SENDERS, AGENT_APPROVAL_MODE, APPROVAL_TIMEOUT,
-                         APPROVALS_DIR, ATTACHMENT_DIR, COMMAND_TOKEN,
-                         FAILED_LABEL, MAX_SEND_ATTEMPTS, PROCESSED_LABEL,
-                         PROGRESS_UPDATES, PROGRESS_BATCH_EVENTS,
-                         PROGRESS_FLUSH_SECONDS, SIGNATURE_SUFFIX,
-                         STATUS_LABELS, TERMINAL_APPROVAL_MODE,
-                         TERMINAL_APPROVAL_TIMEOUT)
+from core.config import (ALLOWED_SENDERS, AGENT_APPROVAL_MODE, AGENT_ENABLED,
+                         APPROVAL_TIMEOUT, APPROVALS_DIR, ATTACHMENT_DIR,
+                         COMMAND_TOKEN, FAILED_LABEL, MAX_SEND_ATTEMPTS,
+                         PROCESSED_LABEL, PROGRESS_UPDATES,
+                         PROGRESS_BATCH_EVENTS, PROGRESS_FLUSH_SECONDS,
+                         SIGNATURE_SUFFIX, STATUS_LABELS, TERMINAL_APPROVAL_MODE,
+                         TERMINAL_APPROVAL_TIMEOUT, TERMINAL_ENABLED)
 
 log = logging.getLogger("email-agent")
 
@@ -390,10 +390,31 @@ def _handle_message(svc, ref, labels, thread_sessions, backend):
 
     info = sessions.session_info(thread_sessions.get(thread_id))
     if info.get("terminal") and not implicit_agent:
+        if not TERMINAL_ENABLED:
+            # kill switch: a thread flagged for terminal mode must never
+            # execute shell commands while terminal_enabled is false
+            plain, html_body = tui.render_plain_notice(
+                "terminal commands are disabled by config "
+                "(terminal_enabled: false) — nothing was executed")
+            _deliver_reply(svc, labels, msg_id, sender_addr, subject, thread_id,
+                           msg_id_header, references, plain, html_body,
+                           pending_store)
+            return
         # terminal mode: the body is a shell command, not an agent prompt
         _run_terminal(svc, labels, msg_id, sender_addr, subject, thread_id,
                       msg_id_header, references, thread_sessions, body,
                       pending_store)
+        return
+
+    if not AGENT_ENABLED:
+        # kill switch: reply commands above still worked locally, but no
+        # agent run — not even an implicit /resume -s request
+        plain, html_body = tui.render_plain_notice(
+            "agent execution is disabled by config (agent_enabled: false) — "
+            "your message was not sent to the agent")
+        _deliver_reply(svc, labels, msg_id, sender_addr, subject, thread_id,
+                       msg_id_header, references, plain, html_body,
+                       pending_store)
         return
 
     if thread_id not in thread_sessions:

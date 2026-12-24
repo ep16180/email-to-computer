@@ -4,6 +4,8 @@
   "from_address": null,
   "poll_seconds": 10,
   "agent": "qwen",
+  "agent_enabled": true,
+  "terminal_enabled": true,
   "agent_cwd": "~/email-agent-workspace",
   "permission_mode": "bypass_permissions",
   "qwen_bin": "qwen",
