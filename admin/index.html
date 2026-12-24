@@ -117,6 +117,13 @@
     font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--ink);
     white-space: pre-wrap; word-break: break-word;
   }
+  /* log color coding (togglable): timestamp / level / thread+strings / errors */
+  .lg-ts { color: var(--muted-ink); }
+  .lg-info { color: var(--green-ink); font-weight: 600; }
+  .lg-warn { color: var(--orange-ink); font-weight: 600; }
+  .lg-err { color: var(--red-ink); font-weight: 600; }
+  .lg-debug { color: var(--muted-ink); }
+  .lg-thread, .lg-str { color: var(--secondary); }
   /* buttons: ghost by default; outline = Apple's blue "Shop iPhone" pill;
      primary = filled vivid blue; danger = red outline (destructive) */
   button {
@@ -278,15 +285,20 @@
   <h2>Log snapshot <span class="muted mono" id="log-path"></span></h2>
   <div class="panel">
     <div class="row" style="margin:0 0 10px">
-      <label>
-        lines
-        <select id="log-lines">
-          <option>100</option>
-          <option selected>200</option>
-          <option>500</option>
-          <option>1000</option>
-        </select>
-      </label>
+      <span style="display:inline-flex; align-items:center; gap:12px">
+        <label>
+          lines
+          <select id="log-lines">
+            <option>100</option>
+            <option selected>200</option>
+            <option>500</option>
+            <option>1000</option>
+          </select>
+        </label>
+        <label class="chip" style="cursor:pointer" title="Color-code timestamps, levels, thread ids and strings">
+          <input type="checkbox" id="log-color" checked> color
+        </label>
+      </span>
       <button id="log-refresh">Tail log</button>
     </div>
     <pre id="logs">loading…</pre>
@@ -504,10 +516,59 @@ async function loadLogs() {
   const lines = $("#log-lines").value;
   const out = await api("/api/logs?lines=" + lines);
   const el = $("#logs");
-  el.textContent = out.lines && out.lines.length
-    ? out.lines.join("\n")
-    : (out.path ? "(log file is empty)" : "(no log file found)");
+  if (out.lines && out.lines.length) {
+    renderLogs(out.lines);
+  } else {
+    lastLogText = "";
+    el.textContent = out.path ? "(log file is empty)" : "(no log file found)";
+  }
   el.scrollTop = el.scrollHeight;
+}
+
+/* ---- log color coding (togglable, on by default) ----
+   Color 1 timestamp (muted), color 2 level (green/orange/red), color 3
+   thread ids + quoted strings (accent blue), tracebacks/errors in red.
+   Every fragment is escaped BEFORE any span is inserted, so log content
+   (subjects, addresses, tool output) can never inject markup. */
+const LOG_COLOR_KEY = "panelLogColors";
+let lastLogText = "";
+
+function logColorOn() {
+  try { return localStorage.getItem(LOG_COLOR_KEY) !== "0"; }
+  catch (e) { return true; }
+}
+
+function colorizeLine(line) {
+  const m = line.match(
+    /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})\s+(INFO|WARNING|WARN|ERROR|CRITICAL|DEBUG)\b(.*)$/);
+  if (m) {
+    const lvl = m[2];
+    const cls = lvl === "INFO" ? "lg-info"
+      : (lvl === "DEBUG" ? "lg-debug"
+        : (lvl.indexOf("WARN") === 0 ? "lg-warn" : "lg-err"));
+    let rest = esc(m[3]);
+    rest = rest.replace(/\(thread\s+[0-9a-fA-F]+\)/g,
+      (s) => `<span class="lg-thread">${s}</span>`);
+    rest = rest.replace(/&#39;[^<]*&#39;/g,
+      (s) => `<span class="lg-str">${s}</span>`);
+    return `<span class="lg-ts">${esc(m[1])}</span> ` +
+           `<span class="${cls}">${esc(lvl)}</span>${rest}`;
+  }
+  if (/^Traceback \(most recent call last\):/.test(line) ||
+      /^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):/.test(line)) {
+    return `<span class="lg-err">${esc(line)}</span>`;
+  }
+  return esc(line);
+}
+
+function colorizeLog(text) {
+  return text.split("\n").map(colorizeLine).join("\n");
+}
+
+function renderLogs(lines) {
+  const text = (lines || []).join("\n");
+  lastLogText = text;
+  $("#logs").innerHTML = logColorOn() ? colorizeLog(text) : esc(text);
 }
 
 async function refreshAll() {
@@ -530,6 +591,14 @@ $("#btn-logout").addEventListener("click", async () => {
 });
 $("#log-refresh").addEventListener("click", () => loadLogs().catch((e) => toast(e.message, true)));
 $("#log-lines").addEventListener("change", () => loadLogs().catch((e) => toast(e.message, true)));
+$("#log-color").addEventListener("change", (e) => {
+  try { localStorage.setItem(LOG_COLOR_KEY, e.target.checked ? "1" : "0"); }
+  catch (err) { /* private mode: in-memory only */ }
+  if (lastLogText) {
+    $("#logs").innerHTML = e.target.checked ? colorizeLog(lastLogText) : esc(lastLogText);
+  }
+});
+$("#log-color").checked = logColorOn();
 $("#auto").addEventListener("change", (ev) => {
   clearInterval(timer);
   if (ev.target.checked) timer = setInterval(refreshAll, 5000);
