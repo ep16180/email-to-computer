@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Email Agent — Sign in</title>
+<style>
+  :root {
+    --bg: #0d1117; --card: #161b22; --border: #30363d;
+    --text: #e6edf3; --muted: #8b949e; --red: #f85149; --blue: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+    min-height: 100vh;
+  }
+  .box {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 34px 38px; width: 340px; max-width: 92vw; text-align: center;
+  }
+  h1 { font-size: 17px; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 22px; }
+  input[type="password"] {
+    width: 100%; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; font-size: 14px; margin-bottom: 12px;
+  }
+  input[type="password"]:focus { outline: none; border-color: var(--blue); }
+  button {
+    width: 100%; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; font-size: 14px; cursor: pointer;
+  }
+  button:hover { border-color: var(--muted); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  #err { color: var(--red); font-size: 12px; margin-top: 12px; min-height: 16px; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>✉️ Email Agent</h1>
+  <div class="sub">admin panel — sign in</div>
+  <form id="f" autocomplete="off">
+    <input type="password" id="pw" placeholder="Panel password"
+           autocomplete="current-password" autofocus>
+    <button type="submit" id="go">Sign in</button>
+    <div id="err"></div>
+  </form>
+</div>
+<script>
+"use strict";
+document.getElementById("f").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const err = document.getElementById("err");
+  const btn = document.getElementById("go");
+  const pw = document.getElementById("pw");
+  err.textContent = "";
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/login", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({password: pw.value}),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (res.ok && out.ok) {
+      location.replace("/");
+      return;
+    }
+    err.textContent = out.error || ("HTTP " + res.status);
+    pw.value = "";
+    pw.focus();
+  } catch (e) {
+    err.textContent = e.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

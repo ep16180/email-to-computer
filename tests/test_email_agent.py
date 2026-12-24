@@ -3976,6 +3976,56 @@ if _panel_path.exists():
             check("update: new remote commit applied + restart advised",
                   ok and "restart the daemon" in msg and (work / "b.txt").exists(),
                   msg)
+
+    # --- password gate helpers ---
+    check("password: correct match",
+          admin_panel.check_password("s3cret-pw", "s3cret-pw") is True)
+    check("password: wrong/empty never match",
+          admin_panel.check_password("s3cret-pw", "nope") is False
+          and admin_panel.check_password("s3cret-pw", "") is False
+          and admin_panel.check_password("s3cret-pw", None) is False
+          and admin_panel.check_password("", "s3cret-pw") is False
+          and admin_panel.check_password("", "") is False)
+    check("password: provided stripped (paste tolerance)",
+          admin_panel.check_password("s3cret-pw", "  s3cret-pw  ") is True)
+    check("cookie_value parses named cookie",
+          admin_panel.cookie_value("a=1; panel_session=abc; b=2",
+                                   "panel_session") == "abc"
+          and admin_panel.cookie_value("x=1", "panel_session") is None
+          and admin_panel.cookie_value(None, "panel_session") is None)
+    _tok = admin_panel.issue_session()
+    check("session: issued token valid, unknown not",
+          admin_panel.session_valid(_tok)
+          and not admin_panel.session_valid("nope")
+          and not admin_panel.session_valid(None))
+    admin_panel.drop_session(_tok)
+    check("session: dropped token invalid",
+          not admin_panel.session_valid(_tok))
+    _ip = "203.0.113.9"
+    admin_panel.clear_login_failures(_ip)
+    for _ in range(admin_panel.THROTTLE_LIMIT):
+        admin_panel.note_login_failure(_ip)
+    check("throttle: limit failures trigger cooldown",
+          admin_panel.login_throttled(_ip) is True)
+    admin_panel.clear_login_failures(_ip)
+    check("throttle: cleared on success",
+          admin_panel.login_throttled(_ip) is False)
+    with tempfile.TemporaryDirectory() as tdP:
+        pdir = Path(tdP)
+        (pdir / "config.json").write_text(json.dumps(
+            {"panel_password": "  pad-width  "}))
+        check("panel_password: read stripped",
+              admin_panel.panel_password(pdir) == "pad-width")
+        (pdir / "config.json").write_text(json.dumps({}))
+        check("panel_password: unset -> ''",
+              admin_panel.panel_password(pdir) == "")
+        (pdir / "config.json").write_text(json.dumps(
+            {"panel_password": "sup3rs3cret-pw"}))
+        _pv = admin_panel.config_view(pdir)
+        check("config_view: panel_password redacted, never raw",
+              _pv["panel_password_set"] is True
+              and "sup3rs3cret-pw" not in json.dumps(_pv),
+              str(_pv.get("panel_password")))
 else:
     print("  (admin/panel.py absent — skipping panel redaction tests)")
 

@@ -121,6 +121,7 @@
     <input type="checkbox" id="auto"> auto-refresh
   </label>
   <button id="refresh">↻ Refresh</button>
+  <button id="btn-logout" title="Sign out">Sign out</button>
 </header>
 
 <main>
@@ -273,6 +274,10 @@ function esc(s) {
 
 async function api(path, opts) {
   const res = await fetch(path, opts);
+  if (res.status === 401 && path !== "/api/login") {
+    location.replace("/login");   // session expired / signed out elsewhere
+    throw new Error("session expired — sign in again");
+  }
   let body = null;
   try { body = await res.json(); } catch (e) { /* non-JSON */ }
   if (!res.ok) throw new Error((body && body.error) || ("HTTP " + res.status));
@@ -385,7 +390,7 @@ function renderConfig(cfg) {
 
   // full settings table — secret keys included; their values arrive from the
   // API already redacted (mask + length hint), never raw
-  const secretKeys = ["command_token"];
+  const secretKeys = ["command_token", "panel_password"];
   const keys = Object.keys(cfg).filter((k) => !k.startsWith("_") && !k.endsWith("_set"));
   let html = "<tr><th>key</th><th>value</th><th>source</th></tr>";
   for (const k of keys) {
@@ -475,6 +480,10 @@ async function refreshAll() {
 /* ------------------------------------------------------------------ */
 
 $("#refresh").addEventListener("click", refreshAll);
+$("#btn-logout").addEventListener("click", async () => {
+  try { await api("/api/logout", {method: "POST"}); } catch (e) { /* ignore */ }
+  location.replace("/login");
+});
 $("#log-refresh").addEventListener("click", () => loadLogs().catch((e) => toast(e.message, true)));
 $("#log-lines").addEventListener("change", () => loadLogs().catch((e) => toast(e.message, true)));
 $("#auto").addEventListener("change", (ev) => {

@@ -2,11 +2,17 @@
 """Admin panel — local dashboard for the email-agent daemon (rough draft).
 
 Serves a single-page dashboard (admin/index.html) plus small JSON APIs that
-read the daemon's state files directly:
+read the daemon's state files directly. Everything is behind a password gate:
+`panel_password` in config.json (unset/empty → the panel refuses to start);
+sign-in sets an HttpOnly session cookie (24 h, in-memory); failed logins are
+throttled per IP.
 
-    GET  /                 the dashboard
+    GET  /login            sign-in page (served instead of the dashboard)
+    POST /api/login        {"password": "..."} → session cookie
+    POST /api/logout       drop the session
+    GET  /                 the dashboard (requires a session)
     GET  /api/status       version, backend, daemon process state, counts
-    GET  /api/config       effective config (defaults merged), token masked
+    GET  /api/config       effective config (defaults merged), secrets redacted
     GET  /api/sessions     thread -> session state (terminal flags, status)
     GET  /api/approvals    pending approval requests in approvals/
     GET  /api/daemon       launchd/process state of the daemon
@@ -35,10 +41,13 @@ Stdlib only — no dependencies, works with the production venv python.
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
+import secrets
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -87,12 +96,14 @@ DEFAULTS = {
     "approval_tools": ["Bash", "Write", "Edit"],
     "approval_timeout": 600,
     "command_token": None,
+    "panel_password": None,    # admin-panel login password (used by the panel
+                               # only; the daemon ignores this key)
 }
 
 # Keys whose values are secrets: the API never returns them raw. The UI gets
 # a redacted text placeholder instead (see redact_secret). Extend this tuple
 # to redact more keys.
-SECRET_KEYS = ("command_token",)
+SECRET_KEYS = ("command_token", "panel_password")
 
 
 def redact_secret(value):
@@ -671,6 +682,118 @@ def tailscale_dns_name():
 
 
 # ---------------------------------------------------------------------------
+# password gate
+#
+# Every page and API call requires a session; sign-in sets an HttpOnly,
+# SameSite=Lax cookie. Fail-closed: the panel refuses to start when
+# `panel_password` is unset/empty in config.json, and login always fails
+# when no password is configured. Sessions live in memory only — restarting
+# the panel signs everyone out.
+# ---------------------------------------------------------------------------
+
+SESSION_COOKIE = "panel_session"
+SESSION_TTL = 86400           # seconds: cookie Max-Age + server-side expiry
+LOGIN_MAX_BODY = 4096
+THROTTLE_LIMIT = 8            # failures per IP ...
+THROTTLE_WINDOW = 60          # ... before a 60s cooldown kicks in
+
+_sessions_lock = threading.Lock()
+_sessions = {}                # token -> issued_at
+_throttle_lock = threading.Lock()
+_failures = {}                # ip -> [count, last_ts]
+
+
+def cookie_value(header, name):
+    """Value of `name` in a Cookie header string, or None."""
+    for part in (header or "").split(";"):
+        if "=" in part:
+            key, value = part.split("=", 1)
+            if key.strip() == name:
+                return value.strip()
+    return None
+
+
+def issue_session():
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with _sessions_lock:
+        expired = [t for t, ts in _sessions.items() if now - ts > SESSION_TTL]
+        for old in expired:
+            del _sessions[old]
+        _sessions[token] = now
+    return token
+
+
+def session_valid(token):
+    if not token:
+        return False
+    with _sessions_lock:
+        issued = _sessions.get(token)
+        if issued is None:
+            return False
+        if time.time() - issued > SESSION_TTL:
+            del _sessions[token]
+            return False
+        return True
+
+
+def drop_session(token):
+    with _sessions_lock:
+        _sessions.pop(token, None)
+
+
+def panel_password(root):
+    """Configured panel password (stripped), or '' when unset/empty."""
+    value = read_config_file(root).get("panel_password")
+    return str(value).strip() if value else ""
+
+
+def check_password(expected, provided):
+    """Timing-safe comparison. Empty expected never matches (fail closed);
+    the provided value is stripped so paste artifacts don't lock anyone out."""
+    if not expected:
+        return False
+    return hmac.compare_digest(expected, str(provided or "").strip())
+
+
+def login_throttled(ip, now=None):
+    now = now if now is not None else time.time()
+    with _throttle_lock:
+        stale = [k for k, (_, ts) in _failures.items() if now - ts > 3600]
+        for key in stale:
+            del _failures[key]
+        record = _failures.get(ip)
+        return bool(record) and record[0] >= THROTTLE_LIMIT \
+            and now - record[1] < THROTTLE_WINDOW
+
+
+def note_login_failure(ip):
+    now = time.time()
+    with _throttle_lock:
+        record = _failures.get(ip)
+        if record:
+            record[0] += 1
+            record[1] = now
+        else:
+            _failures[ip] = [1, now]
+
+
+def clear_login_failures(ip):
+    with _throttle_lock:
+        _failures.pop(ip, None)
+
+
+def session_cookie(token):
+    return (f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; "
+            f"SameSite=Lax; Max-Age={SESSION_TTL}")
+
+
+def cleared_cookie():
+    return (f"{SESSION_COOKIE}=; Path=/; HttpOnly; "
+            f"SameSite=Lax; Max-Age=0")
+
+
+# ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
 
@@ -683,24 +806,82 @@ class PanelHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _send(self, code, body, content_type="application/json"):
+    def _send(self, code, body, content_type="application/json",
+              extra_headers=()):
         if isinstance(body, str):
             body = body.encode()
         self.send_response(code)
         self.send_header("Content-Type", f"{content_type}; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in extra_headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj))
 
+    def _cookie(self, name):
+        return cookie_value(self.headers.get("Cookie"), name)
+
+    def _authenticated(self):
+        return session_valid(self._cookie(SESSION_COOKIE))
+
+    def _read_body(self, limit):
+        """JSON body up to `limit` bytes; returns (obj, error_response)."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > limit:
+            return None, ({"error": f"body must be 1..{limit} bytes"}, 400)
+        try:
+            return json.loads(self.rfile.read(length)), None
+        except json.JSONDecodeError:
+            return None, ({"error": "body must be JSON"}, 400)
+
+    def _handle_login(self):
+        ip = self.client_address[0] if self.client_address else "?"
+        if login_throttled(ip):
+            self._json({"error": "too many attempts — wait 60 seconds"}, 429)
+            return
+        body, err = self._read_body(LOGIN_MAX_BODY)
+        if err:
+            self._json(*err)
+            return
+        expected = panel_password(self.root)
+        if not expected:
+            # fail closed: no configured password means nobody can log in
+            self._json({"error": "panel_password is not set in config.json"},
+                       503)
+            return
+        provided = body.get("password") if isinstance(body, dict) else None
+        if not check_password(expected, provided):
+            note_login_failure(ip)
+            self._json({"error": "wrong password"}, 401)
+            return
+        clear_login_failures(ip)
+        self._send(200, json.dumps({"ok": True}),
+                   extra_headers=[("Set-Cookie",
+                                   session_cookie(issue_session()))])
+
     def do_GET(self):
         parsed = urlparse(self.path)
         route = parsed.path
         try:
-            if route in ("/", "/index.html"):
+            if route == "/login":
+                self._send(200, (HERE / "login.html").read_bytes(),
+                           "text/html")
+            elif not self._authenticated():
+                # the dashboard itself is never served unauthenticated —
+                # only the login page (JSON 401s for API callers)
+                if route in ("/", "/index.html"):
+                    self._send(200, (HERE / "login.html").read_bytes(),
+                               "text/html")
+                else:
+                    self._json({"error": "authentication required"}, 401)
+            elif route in ("/", "/index.html"):
                 html = (HERE / "index.html").read_bytes()
                 self._send(200, html, "text/html")
             elif route == "/api/status":
@@ -734,6 +915,19 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = urlparse(self.path).path
+        if route == "/api/login":
+            self._handle_login()
+            return
+        if route == "/api/logout":
+            token = self._cookie(SESSION_COOKIE)
+            if token:
+                drop_session(token)
+            self._send(200, json.dumps({"ok": True}),
+                       extra_headers=[("Set-Cookie", cleared_cookie())])
+            return
+        if not self._authenticated():
+            self._json({"error": "authentication required"}, 401)
+            return
         if route in ("/api/daemon/start", "/api/daemon/stop",
                      "/api/daemon/restart"):
             action = route.rsplit("/", 1)[1]
@@ -749,17 +943,9 @@ class PanelHandler(BaseHTTPRequestHandler):
         if route != "/api/flags":
             self._json({"error": "not found"}, 404)
             return
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = 0
-        if length <= 0 or length > 8192:
-            self._json({"error": "body must be 1..8192 bytes"}, 400)
-            return
-        try:
-            patch = json.loads(self.rfile.read(length))
-        except json.JSONDecodeError:
-            self._json({"error": "body must be JSON"}, 400)
+        patch, err = self._read_body(8192)
+        if err:
+            self._json(*err)
             return
         changes, error = write_flags(self.root, patch)
         if error:
@@ -804,6 +990,9 @@ def main():
         print(f"note: binding to {bind_host} exposes panel data to {scope}",
               file=sys.stderr)
     root = Path(args.root).expanduser().resolve()
+    if not panel_password(root):
+        parser.error("panel_password is not set in config.json — the panel "
+                     "refuses to run without a password (set it, then retry)")
     handler = make_handler(root, args.log)
     server = ThreadingHTTPServer((bind_host, args.port), handler)
     print(f"admin panel: http://{bind_host}:{args.port}  (root={root})",

@@ -494,6 +494,13 @@ python admin/panel.py --root <dir>    # serve a different install's data
 python admin/panel.py --port 9000     # change the port
 ```
 
+- **Password gate:** set `panel_password` in `config.json` (gitignored). The
+  panel **refuses to start** without it, and every page/API call requires a
+  session: sign-in at `/login` sets an HttpOnly, SameSite=Lax cookie (24 h,
+  in-memory — restarting the panel signs everyone out). Failed sign-ins are
+  throttled per IP (8 → 60 s cooldown). The password is redacted in the
+  settings table like `command_token`. The daemon ignores the key (it logs a
+  harmless "unknown config key" warning).
 - **Never touches mail or the agent itself.** Its actions are limited to:
   writing whitelisted flags to `config.json` (0600, effective on the next
   daemon start); **starting / stopping / restarting the daemon** via launchd
