@@ -4071,7 +4071,6 @@ if _panel_path.exists():
 
         admin_panel.time = _FakeTime4
         admin_panel._service_loaded = lambda: False
-        admin_panel._plist_path = lambda: Path("/nonexistent-svc.plist")
         spawned = []
         admin_panel._spawn_loop = lambda root: spawned.append(root)
         killed = []
@@ -4085,6 +4084,9 @@ if _panel_path.exists():
         admin_panel._loop_pids = pids_seq
         with tempfile.TemporaryDirectory() as tdP:
             proot = Path(tdP)
+            # plist path inside the tempdir: the test must not depend on any
+            # external filesystem state
+            admin_panel._plist_path = lambda: proot / "no-svc.plist"
             # resistant survivor -> abort, never spawn
             spawned.clear()
             killed.clear()
