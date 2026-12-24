@@ -42,11 +42,15 @@ you@anywhere ◀──reply───────┘  in-thread, from the daemon 
   compose link) that work in any mailbox. No external links, nothing installed.
 - **Reply commands** — `/status`, `/sessions`, `/open <n>`, `/tail [n]`, `/stop`, `/help`
   are answered locally by the daemon (no agent run, no quota).
-- **Email approval gates** (qwen backend) — with `approval_mode: "confirm"`, dangerous tools
-  (Bash/Write/Edit by default) pause and email you an approval request; reply YES/NO in the
-  thread to allow or block (also `/yes`, `/no`, `/stop`). The triggering message is badged
-  `Agent/Waiting` while a gate is open. No reply before `approval_timeout` → the call is
-  blocked (fail-closed).
+- **Email approval gates** — two independent modes:
+  - `agent_approval_mode: "strict"` (qwen backend) — dangerous agent tools
+    (Bash/Write/Edit by default) pause and email you an approval request; reply YES/NO in
+    the thread to allow or block (also `/yes`, `/no`, `/stop`). The triggering message is
+    badged `Agent/Waiting` while a gate is open. No reply before `approval_timeout` → the
+    call is blocked (fail-closed). (`"confirm"` is accepted as an alias of `"strict"`.)
+  - `terminal_approval_mode: "strict"` (any backend) — every `/terminal` shell command
+    emails an approval request and waits for your YES before executing; NO or timeout
+    (window `terminal_approval_timeout`) means the command is **not executed**.
 - **Proper threading** — replies carry `In-Reply-To`/`References`/`threadId`, so chains stay
   coherent in any mail client.
 - **Retry-safe replies** — if sending a reply fails, the answer is cached and re-sent on later
@@ -135,8 +139,10 @@ Edit **`config.json`** (gitignored; `config.example.json` is the template):
 | `update_repo` | `"ep16180/email-to-computer"` | Repo whose latest GitHub release is the update source. |
 | `auto_update` | `false` | Apply updates in place between poll passes (see [Versioning & updates](#versioning--updates)). |
 | `signature_suffix` | `[]` | Trailing sign-off lines (e.g. `["Sincerely,", "Your Name"]`) stripped from the request when a `/command` line chains it — case-insensitive, `*emphasis*` ignored. Regular messages are untouched. Keep personal suffixes in `config.json` (gitignored). |
-| `approval_mode` | `"off"` | `"off"` \| `"confirm"` — gate `approval_tools` on an email reply (qwen backend only). |
-| `approval_tools` | `["Bash", "Write", "Edit"]` | Tool names gated when `approval_mode` is `"confirm"`. |
+| `agent_approval_mode` | `"off"` | `"off"` \| `"confirm"` \| `"strict"` — gate `approval_tools` on an email reply (qwen backend only; `"confirm"` = `"strict"`). Legacy key `approval_mode` still works as an alias. |
+| `terminal_approval_mode` | `"off"` | `"off"` \| `"strict"` — every `/terminal` command needs an email YES before it runs (any backend; fail-closed on timeout). |
+| `terminal_approval_timeout` | `600` | Seconds a terminal command waits for an approval reply before it is blocked. |
+| `approval_tools` | `["Bash", "Write", "Edit"]` | Tool names gated when `agent_approval_mode` is `"confirm"`/`"strict"`. |
 | `approval_timeout` | `600` | Seconds a gated tool call waits for a YES/NO reply before being blocked. Must be lower than `qwen_timeout`. |
 
 ## Agent backends
@@ -152,7 +158,7 @@ module in `agents/`, and `agents/dispatch.py` owns all the email machinery aroun
 | Model override | `model` (`-m`) | `opencode_model` (`--model provider/model`) |
 | Timeout | `qwen_timeout` | `opencode_timeout` (falls back to `qwen_timeout`) |
 | Permission handling | `permission_mode` + email approval gates | `opencode_auto_approve` (`--auto`) |
-| Email approval gates | yes (`approval_mode: "confirm"`) | no — use opencode's own [permissions](https://opencode.ai/docs/permissions/) config |
+| Email approval gates | yes (`agent_approval_mode: "strict"`) | no — use opencode's own [permissions](https://opencode.ai/docs/permissions/) config |
 
 **OpenCode setup**: install OpenCode and authenticate at least one provider
 (`opencode auth login` or `/connect` in the TUI). Then set `"agent": "opencode"` in
@@ -306,8 +312,10 @@ capped at 64 KB (head+tail kept, captured with bounded memory); commands are kil
 `terminal_timeout` seconds (default 120) — the whole process group. A trailing signature
 (`signature_suffix`) is stripped from terminal bodies; attachments are ignored in
 terminal mode. Terminal mode works on either backend and survives `/new` in the thread
-(it is dropped when the thread mapping is deleted, e.g. by `/delete`), and is **refused
-while `approval_mode: "confirm"`** so shell commands can't bypass the email approval gate.
+(it is dropped when the thread mapping is deleted, e.g. by `/delete`). With
+`terminal_approval_mode: "strict"`, each command first emails an approval request and only
+runs after your YES — NO or a timeout (`terminal_approval_timeout`) means it is **not
+executed** (fail-closed).
 
 Run state (`/status`, `/tail`, digests) is in-memory: rebuilt per run, lost on daemon
 restart — the mailbox stays the source of truth.
@@ -412,8 +420,8 @@ On Linux headless servers, user services survive logout if lingering is enabled:
   remote console: the sender can run any command your user account can, with no AI filter
   in between — the same trust level as the agent backends' `--auto` defaults, reachable
   without prompting the agent. Only `/terminal exit` (or a deleted thread mapping) ends it.
-  Terminal mode is **refused while `approval_mode: "confirm"`** — shell commands would
-  bypass the email approval gate. Terminal output capture is bounded in memory
+  With `terminal_approval_mode: "strict"` every command instead waits for an email YES
+  first (fail-closed on timeout). Terminal output capture is bounded in memory
   (head+tail, 64 KB kept); a command can still detach children with `setsid`, which
   escape the timeout's process-group kill.
 - **Optional shared secret against From-spoofing.** The allowlist trusts the `From:`
@@ -428,7 +436,8 @@ On Linux headless servers, user services survive logout if lingering is enabled:
 
   | Option | Isolation | Cost |
   |---|---|---|
-  | `approval_mode: "confirm"` (qwen backend) | human-in-the-loop for gated tools | each gated tool call waits for an email YES/NO; blocked on timeout |
+  | `agent_approval_mode: "strict"` (qwen backend) | human-in-the-loop for gated tools | each gated tool call waits for an email YES/NO; blocked on timeout |
+  | `terminal_approval_mode: "strict"` (any backend) | human-in-the-loop for shell commands | each terminal command waits for an email YES/NO; not executed on deny/timeout |
   | opencode `permissions` config | human-in-the-loop via opencode's own rules | headless runs can't answer prompts, so gated tools fail unless auto-approved |
   | `bypass_permissions` / `--auto` (defaults) | none beyond the user account | none; fully capable agent |
   | `permission_mode: "accept_edits"` (qwen) | auto-approves file edits, still asks for shell/etc. | in `-p` mode nothing can answer prompts, so tool-using tasks will stall/fail |

@@ -16,7 +16,7 @@ from pathlib import Path
 
 from agents import procutil
 from core import parse
-from core.config import (AGENT_CWD, APPROVAL_MODE, APPROVAL_TIMEOUT,
+from core.config import (AGENT_CWD, AGENT_APPROVAL_MODE, APPROVAL_TIMEOUT,
                          APPROVALS_DIR, APPROVAL_TOOLS, PERMISSION_MODE,
                          QWEN_TIMEOUT, CFG, ROOT)
 
@@ -223,7 +223,7 @@ def run_qwen(prompt, session_id, resume, attachments=(), on_event=None):
         base += ["--attachment", str(path)]
     sid_args = ["--resume", session_id] if resume else ["--session-id", session_id]
     env = None
-    if APPROVAL_MODE == "confirm":
+    if AGENT_APPROVAL_MODE in ("confirm", "strict"):
         base += ["--settings", str(write_approval_settings())]
         env = _approval_env()
 

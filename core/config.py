@@ -69,7 +69,13 @@ DEFAULTS = {
                                  # Case-insensitive, *emphasis* markers ignored.
                                  # Keep personal suffixes in config.json (gitignored),
                                  # never in committed code.
-    "approval_mode": "off",      # off | confirm — gate approval_tools on an email reply
+    "agent_approval_mode": "off",  # off | confirm | strict — gate approval_tools on an
+                                   # email reply (qwen backend only; "confirm" is an
+                                   # alias of "strict")
+    "approval_mode": "off",      # DEPRECATED legacy alias of agent_approval_mode
+    "terminal_approval_mode": "off",  # off | strict — every /terminal command needs an
+                                      # email YES before it runs (fail-closed on timeout)
+    "terminal_approval_timeout": 600,  # seconds a terminal command waits for approval
     "approval_tools": ["Bash", "Write", "Edit"],
     "approval_timeout": 600,     # seconds a tool call waits for an approval reply
     "command_token": None,       # optional shared secret: every email must contain
@@ -89,6 +95,9 @@ def load_config():
                 cfg[key] = user_cfg[key]
             else:
                 print(f"warning: ignoring unknown config key {key!r}", file=sys.stderr)
+        # legacy alias: approval_mode -> agent_approval_mode
+        if "agent_approval_mode" not in user_cfg and "approval_mode" in user_cfg:
+            cfg["agent_approval_mode"] = user_cfg["approval_mode"]
     else:
         print("warning: no config.json found; using defaults "
               "(allowed_senders is empty — the agent will refuse to run)", file=sys.stderr)
@@ -120,7 +129,10 @@ QWEN_TIMEOUT = int(CFG["qwen_timeout"])
 MAX_MESSAGES_PER_PASS = int(CFG["max_messages_per_pass"])
 MAX_SEND_ATTEMPTS = int(CFG["max_send_attempts"])
 PROGRESS_UPDATES = str(CFG["progress_updates"]).lower()
-APPROVAL_MODE = str(CFG["approval_mode"]).lower()
+AGENT_APPROVAL_MODE = str(CFG["agent_approval_mode"]).lower()
+APPROVAL_MODE = AGENT_APPROVAL_MODE  # deprecated alias (legacy config name)
+TERMINAL_APPROVAL_MODE = str(CFG["terminal_approval_mode"]).lower()
+TERMINAL_APPROVAL_TIMEOUT = int(CFG.get("terminal_approval_timeout") or 600)
 APPROVAL_TOOLS = [str(t) for t in CFG["approval_tools"]]
 APPROVAL_TIMEOUT = int(CFG["approval_timeout"])
 OPENCODE_TIMEOUT = int(CFG["opencode_timeout"] or CFG["qwen_timeout"])

@@ -42,24 +42,33 @@ Bare ("-nc") threads intercept only /terminal and /stop; every other
 "/"-line is shell input too.
 """
 import base64
+import json
 import logging
 import os
 import subprocess
+import time
+import uuid
 
+from datetime import datetime, timezone
 from email import message_from_bytes
 from email.utils import parseaddr
 
 from agents import commands, progress, terminal, tui, ui
 from agents.approvals import ApprovalsManager
 from core import gmail, parse, pending, runstate, sessions, version
-from core.config import (ALLOWED_SENDERS, APPROVAL_MODE, APPROVAL_TIMEOUT,
+from core.config import (ALLOWED_SENDERS, AGENT_APPROVAL_MODE, APPROVAL_TIMEOUT,
                          APPROVALS_DIR, ATTACHMENT_DIR, COMMAND_TOKEN,
                          FAILED_LABEL, MAX_SEND_ATTEMPTS, PROCESSED_LABEL,
                          PROGRESS_UPDATES, PROGRESS_BATCH_EVENTS,
                          PROGRESS_FLUSH_SECONDS, SIGNATURE_SUFFIX,
-                         STATUS_LABELS)
+                         STATUS_LABELS, TERMINAL_APPROVAL_MODE,
+                         TERMINAL_APPROVAL_TIMEOUT)
 
 log = logging.getLogger("email-agent")
+
+# agent tool-call gate mode (legacy module name kept: tests and older callers
+# patch dispatch.APPROVAL_MODE; "confirm" and "strict" both mean gated)
+APPROVAL_MODE = AGENT_APPROVAL_MODE
 
 _tool_input_summary = parse.summarize_tool_input
 
@@ -128,6 +137,54 @@ def _deliver_reply(svc, labels, msg_id, sender_addr, subject, thread_id,
                     entry["attempts"], MAX_SEND_ATTEMPTS)
 
 
+def _wait_terminal_decision(approvals_dir, rid, timeout):
+    """Poll for a terminal approval decision file. Returns 'allow', 'deny',
+    or 'timeout' (fail-closed: no decision = do not run)."""
+    deadline = time.monotonic() + max(1, int(timeout))
+    decision_path = approvals_dir / f"{rid}.decision"
+    while time.monotonic() < deadline:
+        try:
+            decision = decision_path.read_text().strip().lower()
+        except OSError:
+            decision = ""
+        if decision == "allow":
+            return "allow"
+        if decision.startswith("deny"):
+            return "deny"
+        time.sleep(0.5)
+    return "timeout"
+
+
+def _request_terminal_approval(svc, labels, sender_addr, subject, thread_id,
+                               msg_id, msg_id_header, references, body,
+                               timeout):
+    """Email a YES/NO approval request for a terminal command and wait for the
+    decision. The ApprovalsManager thread mails the request and collects the
+    reply; returns 'allow', 'deny', or 'timeout' (fail-closed)."""
+    manager = ApprovalsManager(svc, labels, sender_addr, subject, thread_id,
+                               msg_id_header, references, APPROVALS_DIR, timeout,
+                               msg_id=msg_id)
+    manager.start()
+    rid = uuid.uuid4().hex[:12]
+    request_path = APPROVALS_DIR / f"{rid}.json"
+    try:
+        request_path.write_text(json.dumps({
+            "request_id": rid, "session_id": "", "tool_name": "terminal",
+            "tool_input": {"command": body},
+            "title": "The terminal command wants to run:",
+            "created_at": datetime.now(timezone.utc).isoformat()}))
+        try:
+            os.chmod(request_path, 0o600)
+        except OSError:
+            pass
+        log.info("terminal approval requested (%s): %s", rid,
+                 " ".join(body.split())[:200])
+        return _wait_terminal_decision(APPROVALS_DIR, rid, timeout)
+    finally:
+        manager.stop()
+        manager.cleanup()
+
+
 def _run_terminal(svc, labels, msg_id, sender_addr, subject, thread_id,
                   msg_id_header, references, thread_sessions, body,
                   pending_store):
@@ -152,6 +209,29 @@ def _run_terminal(svc, labels, msg_id, sender_addr, subject, thread_id,
     ui.apply_status(svc, labels, msg_id, "active",
                     remove=[STATUS_LABELS["done"], STATUS_LABELS["error"],
                             STATUS_LABELS["waiting"]])
+    # terminal_approval_mode=strict: every command needs an email YES first.
+    # Fail-closed: deny or timeout means the command is NOT executed.
+    if TERMINAL_APPROVAL_MODE in ("confirm", "strict"):
+        decision = _request_terminal_approval(
+            svc, labels, sender_addr, subject, thread_id, msg_id,
+            msg_id_header, references, body, TERMINAL_APPROVAL_TIMEOUT)
+        if decision != "allow":
+            status = "timeout" if decision == "timeout" else "error"
+            runstate.finish(thread_id, status)
+            if thread_id in thread_sessions:
+                sessions.set_status(thread_sessions, thread_id, status)
+            ui.apply_status(svc, labels, msg_id, ui.end_status(status),
+                            remove=[STATUS_LABELS["active"],
+                                    STATUS_LABELS["waiting"]])
+            reason = (f"no approval response within {TERMINAL_APPROVAL_TIMEOUT}s"
+                      if decision == "timeout" else "approval denied")
+            plain, html_body = tui.render_plain_notice(
+                f"terminal command NOT executed: {reason}. Nothing was run. "
+                "Future commands need a YES reply to the approval email.")
+            _deliver_reply(svc, labels, msg_id, sender_addr, subject, thread_id,
+                           msg_id_header, references, plain, html_body,
+                           pending_store)
+            return
     try:
         output, exit_code, timed_out, stopped, truncated = terminal.run_command(
             body, stop_event=state.stop_requested)
@@ -380,7 +460,7 @@ def _handle_message(svc, ref, labels, thread_sessions, backend):
                                      msg_id_header, references)
 
     manager = None
-    if APPROVAL_MODE == "confirm" and backend.supports_approvals:
+    if APPROVAL_MODE in ("confirm", "strict") and backend.supports_approvals:
         manager = ApprovalsManager(
             svc, labels, sender_addr, subject, thread_id,
             msg_id_header, references, APPROVALS_DIR, APPROVAL_TIMEOUT,

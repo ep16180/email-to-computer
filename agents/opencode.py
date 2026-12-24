@@ -17,7 +17,7 @@ import threading
 
 from agents import procutil
 from core import parse
-from core.config import (AGENT_CWD, APPROVAL_MODE, CFG, OPENCODE_AUTO_APPROVE,
+from core.config import (AGENT_CWD, CFG, OPENCODE_AUTO_APPROVE,
                          OPENCODE_TIMEOUT)
 
 log = logging.getLogger("email-agent")

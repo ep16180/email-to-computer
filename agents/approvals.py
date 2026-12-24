@@ -1,6 +1,9 @@
-"""Approval manager: bridges tool-call approval requests to the email thread.
+"""Approval manager: bridges tool-call and terminal-command approval requests
+to the email thread.
 
-While an agent run is active (approval_mode=confirm), a background thread:
+While an agent run is active (agent_approval_mode=strict) — or while a
+terminal command awaits approval (terminal_approval_mode=strict) — a
+background thread:
   1. watches the approvals directory for request files written by the
      PreToolUse hook (agents/approval_gate.py) and emails an approval
      request into the conversation thread;
@@ -105,8 +108,9 @@ class ApprovalsManager:
             if not isinstance(request, dict) or "tool_name" not in request:
                 continue  # not a gate request (stray file in the dir)
             self._counter += 1
+            lead = request.get("title") or "The agent wants to run:"
             body = (
-                f"[approval {self._counter}] The agent wants to run:\n\n"
+                f"[approval {self._counter}] {lead}\n\n"
                 f"{request.get('tool_name', '?')}: "
                 f"{parse.summarize_tool_input(request.get('tool_input'), 400)}\n\n"
                 f"Reply YES to allow, NO to block.\n"

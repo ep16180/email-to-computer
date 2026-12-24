@@ -3133,8 +3133,8 @@ orig_prog_t, orig_ap_t = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
 orig_label_t = tui_mod.MODE_LABEL
 orig_sig_t = dispatch.SIGNATURE_SUFFIX
-orig_ap_cmd_t = cmd_mod.APPROVAL_MODE
-cmd_mod.APPROVAL_MODE = "off"  # hermetic: /terminal enter must not be refused
+orig_term_mode_t = dispatch.TERMINAL_APPROVAL_MODE
+dispatch.TERMINAL_APPROVAL_MODE = "off"  # hermetic: no approval gate in these tests
 # the dev machine has no ~/email-agent-workspace: terminal commands run in the
 # test tempdir instead (AGENT_CWD is read per call in terminal.run_command)
 
@@ -3388,7 +3388,7 @@ with tempfile.TemporaryDirectory() as tdTC:
     finally:
         core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE = orig_pfT, orig_sfT
         terminal_mod.AGENT_CWD = orig_cwd_t
-        cmd_mod.APPROVAL_MODE = orig_ap_cmd_t
+        dispatch.TERMINAL_APPROVAL_MODE = orig_term_mode_t
 core_gmail.send_reply = orig_send_t
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog_t, orig_ap_t
 tui_mod.MODE_LABEL = orig_label_t
@@ -3424,6 +3424,39 @@ check("message_has_token body+subject",
       and core_parse.message_has_token("", "Re: tok123", "tok123"))
 check("message_has_token rejects missing",
       not core_parse.message_has_token("run", "s", "tok123"))
+# approval mode defaults + legacy alias
+check("approval modes default off",
+      core_config.DEFAULTS["agent_approval_mode"] == "off"
+      and core_config.DEFAULTS["terminal_approval_mode"] == "off")
+with tempfile.TemporaryDirectory() as tdL:
+    orig_cfg_file = core_config.CONFIG_FILE
+    core_config.CONFIG_FILE = Path(tdL) / "config.json"
+    try:
+        core_config.CONFIG_FILE.write_text(json.dumps({"approval_mode": "confirm"}))
+        cfg = core_config.load_config()
+        check("legacy approval_mode aliases agent_approval_mode",
+              cfg["agent_approval_mode"] == "confirm",
+              str(cfg.get("agent_approval_mode")))
+        core_config.CONFIG_FILE.write_text(
+            json.dumps({"agent_approval_mode": "strict"}))
+        cfg = core_config.load_config()
+        check("agent_approval_mode strict read",
+              cfg["agent_approval_mode"] == "strict")
+    finally:
+        core_config.CONFIG_FILE = orig_cfg_file
+# terminal decision wait: allow / deny / timeout (fail-closed)
+with tempfile.TemporaryDirectory() as tdA:
+    dA = Path(tdA)
+    (dA / "r1.decision").write_text("allow")
+    check("terminal decision allow",
+          dispatch._wait_terminal_decision(dA, "r1", 5) == "allow")
+    (dA / "r2.decision").write_text("deny: user declined")
+    check("terminal decision deny",
+          dispatch._wait_terminal_decision(dA, "r2", 5) == "deny")
+    t0 = time.time()
+    res = dispatch._wait_terminal_decision(dA, "r3", 1)
+    check("terminal decision timeout fail-closed",
+          res == "timeout" and time.time() - t0 < 4, res)
 # dash-prefixed agent/model overrides are rejected (argv flag injection)
 for kw in ({"agent": "-x"}, {"model": "-m"}):
     try:
@@ -3457,8 +3490,8 @@ orig_prog_s, orig_ap_s = dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = "off", "off"
 orig_tok_s = dispatch.COMMAND_TOKEN
 orig_label_s = tui_mod.MODE_LABEL
-orig_ap_cmd_s = cmd_mod.APPROVAL_MODE
-cmd_mod.APPROVAL_MODE = "off"
+orig_term_mode_s = dispatch.TERMINAL_APPROVAL_MODE
+dispatch.TERMINAL_APPROVAL_MODE = "off"
 
 with tempfile.TemporaryDirectory() as tdS:
     orig_pfS, orig_sfS = core_pending.PENDING_FILE, core_sessions.SESSIONS_FILE
@@ -3516,17 +3549,23 @@ with tempfile.TemporaryDirectory() as tdS:
         r, svcS = run_sec_cmd("hello", "t-S", {}, subject="a  b   c")
         check("subject whitespace collapsed in reply",
               r and r[0][0] == "a b c", str(r)[:200])
-        # terminal enter refused while approval_mode=confirm
-        cmd_mod.APPROVAL_MODE = "confirm"
+        # terminal_approval_mode=strict fails closed when no approval arrives
+        orig_term_mode_x = dispatch.TERMINAL_APPROVAL_MODE
+        orig_term_to_x = dispatch.TERMINAL_APPROVAL_TIMEOUT
+        dispatch.TERMINAL_APPROVAL_MODE = "strict"
+        dispatch.TERMINAL_APPROVAL_TIMEOUT = 1
         try:
-            tsC = {}
-            r, svcC = run_sec_cmd("/terminal", "t-C", tsC)
-            check("terminal refused under approval_mode=confirm",
-                  len(r) == 1
-                  and "disabled while approval_mode=confirm" in r[0][1]
-                  and "t-C" not in tsC, str(r)[:250])
+            tsX = {}
+            run_sec_cmd("/terminal", "t-X", tsX)  # enter: no command, no gate
+            marker = Path(tdS) / "pwned"
+            r, svcX = run_sec_cmd(f"touch {marker}", "t-X", tsX)
+            check("terminal strict: command not executed on timeout",
+                  not marker.exists(), str(marker))
+            check("terminal strict: blocked notice replied",
+                  any("NOT executed" in b for _, b in r), str(r)[:250])
         finally:
-            cmd_mod.APPROVAL_MODE = "off"
+            dispatch.TERMINAL_APPROVAL_MODE = orig_term_mode_x
+            dispatch.TERMINAL_APPROVAL_TIMEOUT = orig_term_to_x
         # enter/exit banners carry the NEW mode in their footer badge
         tsB = {}
         r, _ = run_sec_cmd("/terminal", "t-B", tsB)
@@ -3540,8 +3579,8 @@ with tempfile.TemporaryDirectory() as tdS:
 core_gmail.send_reply = orig_send_sec
 dispatch.PROGRESS_UPDATES, dispatch.APPROVAL_MODE = orig_prog_s, orig_ap_s
 dispatch.COMMAND_TOKEN = orig_tok_s
+dispatch.TERMINAL_APPROVAL_MODE = orig_term_mode_s
 tui_mod.MODE_LABEL = orig_label_s
-cmd_mod.APPROVAL_MODE = orig_ap_cmd_s
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

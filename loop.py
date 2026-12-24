@@ -147,11 +147,12 @@ def main():
                     "read and write anything this user account can; agent_cwd (%s) is "
                     "a convention, not a sandbox — see README 'Security'",
                     config.AGENT_CWD)
-    if config.APPROVAL_MODE == "confirm":
+    if config.AGENT_APPROVAL_MODE in ("confirm", "strict"):
         if not backend.supports_approvals:
-            log.warning("approval_mode=confirm has no effect with the %s backend — "
+            log.warning("agent_approval_mode=%s has no effect with the %s backend — "
                         "email approval gates only work with qwen (use qwen, or "
-                        "opencode's own permission config)", backend.name)
+                        "opencode's own permission config)",
+                        config.AGENT_APPROVAL_MODE, backend.name)
         else:
             if config.APPROVAL_TIMEOUT >= backend.timeout:
                 log.warning("approval_timeout (%ss) >= %s timeout (%ss): a waiting "
@@ -160,8 +161,13 @@ def main():
             for stale in list(config.APPROVALS_DIR.glob("*.json")) + list(
                     config.APPROVALS_DIR.glob("*.decision")):
                 stale.unlink(missing_ok=True)
-            log.info("approval_mode=confirm: gated tools %s, reply window %ss",
-                     config.APPROVAL_TOOLS, config.APPROVAL_TIMEOUT)
+            log.info("agent_approval_mode=%s: gated tools %s, reply window %ss",
+                     config.AGENT_APPROVAL_MODE, config.APPROVAL_TOOLS,
+                     config.APPROVAL_TIMEOUT)
+    if config.TERMINAL_APPROVAL_MODE in ("confirm", "strict"):
+        log.info("terminal_approval_mode=%s: every terminal command needs an email "
+                 "YES (reply window %ss, fail-closed on timeout)",
+                 config.TERMINAL_APPROVAL_MODE, config.TERMINAL_APPROVAL_TIMEOUT)
     while True:
         try:
             poll_once(svc, labels, thread_sessions, backend)
