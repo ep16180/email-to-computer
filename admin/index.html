@@ -167,7 +167,7 @@
   <span class="chip">backend: <span id="backend">…</span></span>
   <span class="spacer"></span>
   <label class="chip" style="cursor:pointer">
-    <input type="checkbox" id="auto"> auto-refresh
+    <input type="checkbox" id="auto" checked> auto-refresh
   </label>
   <button id="refresh">Refresh</button>
   <button id="btn-logout" title="Sign out">Sign out</button>
@@ -608,6 +608,10 @@ $("#btn-update").addEventListener("click", async () => {
     btn.disabled = false;
   }
 });
+
+// auto-refresh starts ON (the checkbox is checked by default); the toggle
+// in the header can turn it off again
+if ($("#auto").checked) timer = setInterval(refreshAll, 5000);
 
 refreshAll();
 </script>
