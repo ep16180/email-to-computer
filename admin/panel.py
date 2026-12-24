@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Admin panel — local dashboard for the email-agent daemon (rough draft).
+"""Admin panel — local dashboard for the email-agent daemon.
 
 Serves a single-page dashboard (admin/index.html) plus small JSON APIs that
 read the daemon's state files directly. Everything is behind a password gate:
@@ -369,11 +369,20 @@ def build_status(root, log_path=None):
     }
 
 
+_flags_lock = threading.Lock()
+
+
 def write_flags(root, patch):
     """Validate + apply an /api/flags patch to config.json (atomic, 0600).
-    Returns (changes, error)."""
+    Returns (changes, error). Locked: concurrent writers must not interleave
+    the read-modify-write (ThreadingHTTPServer serves requests in threads)."""
     if not isinstance(patch, dict) or not patch:
         return {}, "body must be a non-empty JSON object"
+    with _flags_lock:
+        return _write_flags_unlocked(root, patch)
+
+
+def _write_flags_unlocked(root, patch):
     path = Path(root) / "config.json"
     current = read_config_file(root)
     if current.get("_parse_error"):
@@ -510,9 +519,10 @@ def run_daemon_action(action, root, dry_run=False):
             mode = "launchd"
             planned = [["launchctl", "kickstart", "-k", target]]
         elif plist.exists():
+            # service is known NOT loaded here: a bootout would fail (and
+            # abort the restart before bootstrap), so bootstrap directly
             mode = "launchd"
-            planned = [["launchctl", "bootout", target],
-                       ["launchctl", "bootstrap", domain, str(plist)]]
+            planned = [["launchctl", "bootstrap", domain, str(plist)]]
         else:
             mode = "process"
             planned = [["kill", "loop.py"], ["spawn", "loop.py"]]
@@ -523,6 +533,9 @@ def run_daemon_action(action, root, dry_run=False):
     # ---- process fallback ----
     if mode == "process":
         if action == "stop":
+            # unreachable via the planner (stop is always launchd mode, whose
+            # post-bootout sweep covers the no-plist case); defensive only:
+            # kill, never spawn, on a stop
             pids = _loop_pids(root)
             _kill_pids(pids)
             return True, ("stopped" if pids else "not running"), planned
@@ -550,6 +563,10 @@ def run_daemon_action(action, root, dry_run=False):
     if action == "stop":
         time.sleep(0.5)
         _kill_pids(_loop_pids(root))  # belt-and-braces after bootout
+        time.sleep(0.5)
+        if _loop_pids(root) or _service_loaded():
+            return False, ("stop issued but the daemon is still detected — "
+                           "check agent.log / panel log"), planned
         return True, "stopped", planned
     time.sleep(1)
     if action == "start":
@@ -757,10 +774,12 @@ def panel_password(root):
 
 def check_password(expected, provided):
     """Timing-safe comparison. Empty expected never matches (fail closed);
-    the provided value is stripped so paste artifacts don't lock anyone out."""
+    the provided value is stripped so paste artifacts don't lock anyone out.
+    Compared as UTF-8 bytes: compare_digest rejects non-ASCII str operands."""
     if not expected:
         return False
-    return hmac.compare_digest(expected, str(provided or "").strip())
+    return hmac.compare_digest(expected.encode("utf-8"),
+                               str(provided or "").strip().encode("utf-8"))
 
 
 def login_throttled(ip, now=None):

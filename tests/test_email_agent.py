@@ -3927,9 +3927,59 @@ if _panel_path.exists():
             check("daemon: restart (loaded) plans kickstart -k",
                   ok and planned == [["launchctl", "kickstart", "-k", tgt]],
                   str(planned))
+            # restart with a plist but NOT loaded: bootout would fail and
+            # abort the restart, so the plan must be bootstrap alone
+            admin_panel._service_loaded = lambda: False
+            admin_panel._plist_path = lambda: plist
+            ok, msg, planned = admin_panel.run_daemon_action("restart", droot, True)
+            check("daemon: restart (plist, not loaded) plans bootstrap only",
+                  ok and planned == [["launchctl", "bootstrap",
+                                      f"gui/{admin_panel._uid()}", str(plist)]],
+                  str(planned))
     finally:
         (admin_panel._plist_path, admin_panel._service_loaded,
          admin_panel._loop_pids) = _orig_ctl
+
+    # --- daemon stop: honest outcome reporting (fully faked, no launchctl) ---
+    _orig_ctl2 = (admin_panel._run, admin_panel._kill_pids,
+                  admin_panel._loop_pids, admin_panel._service_loaded,
+                  admin_panel.time)
+    try:
+        class _FakeTime:
+            time = staticmethod(time.time)
+
+            @staticmethod
+            def sleep(_seconds):
+                pass  # keep the suite fast and deterministic
+
+        class _FakeRun:
+            returncode = 0
+            stderr = ""
+            stdout = ""
+
+        admin_panel.time = _FakeTime
+        admin_panel._run = lambda cmd, timeout=30: _FakeRun()
+        admin_panel._service_loaded = lambda: False
+        killed = []
+        admin_panel._kill_pids = lambda pids: killed.extend(pids)
+        with tempfile.TemporaryDirectory() as tdS:
+            sroot = Path(tdS)
+            # clean stop: nothing running, nothing survives
+            admin_panel._loop_pids = lambda root: []
+            ok, msg, _ = admin_panel.run_daemon_action("stop", sroot, False)
+            check("daemon: stop reports stopped when nothing survives",
+                  ok and msg == "stopped" and killed == [], f"{ok} {msg}")
+            # a survivor remains after the kill attempt -> honest failure
+            killed.clear()
+            admin_panel._loop_pids = lambda root: [4242]
+            ok, msg, _ = admin_panel.run_daemon_action("stop", sroot, False)
+            check("daemon: stop fails when a survivor remains (kill attempted)",
+                  (not ok) and "still detected" in msg and killed == [4242],
+                  f"{ok} {msg} killed={killed}")
+    finally:
+        (admin_panel._run, admin_panel._kill_pids, admin_panel._loop_pids,
+         admin_panel._service_loaded,
+         admin_panel.time) = _orig_ctl2
 
     # --- version comparison (pure) ---
     check("version_key parses v1.5.0 / 1.2",
@@ -3988,6 +4038,12 @@ if _panel_path.exists():
           and admin_panel.check_password("", "") is False)
     check("password: provided stripped (paste tolerance)",
           admin_panel.check_password("s3cret-pw", "  s3cret-pw  ") is True)
+    _npw = "pÄSS-wörd-✓"
+    check("password: non-ASCII compares without TypeError",
+          admin_panel.check_password(_npw, _npw) is True
+          and admin_panel.check_password(_npw, "wrong") is False
+          and admin_panel.check_password(_npw, "") is False
+          and admin_panel.check_password(_npw, None) is False)
     check("cookie_value parses named cookie",
           admin_panel.cookie_value("a=1; panel_session=abc; b=2",
                                    "panel_session") == "abc"

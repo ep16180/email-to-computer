@@ -480,7 +480,7 @@ On Linux headless servers, user services survive logout if lingering is enabled:
   path. `core/auth.py` needs a browser once — use its printed URL on any machine, or run it on
   your desktop and copy `token.json` + `credentials.json` to the server.
 
-## Admin panel (draft)
+## Admin panel
 
 A local, read-mostly web dashboard for the daemon's state — config flags,
 kill switches, approval modes, sessions, pending approvals, and a log tail.
@@ -514,10 +514,9 @@ python admin/panel.py --port 9000     # change the port
   Daemon state is detected from the process list + launchd, so the panel
   works with the daemon stopped.
 
-The panel is a rough draft. The daemon-control and update buttons are
-confirm-guarded in the UI; the underlying actions are dry-runnable
-(`run_daemon_action(..., dry_run=True)` / `run_update(..., dry_run=True)`)
-for testing.
+The daemon-control and update buttons are confirm-guarded in the UI; the
+underlying actions are dry-runnable (`run_daemon_action(..., dry_run=True)` /
+`run_update(..., dry_run=True)`) for testing.
 
 ## Project layout
 

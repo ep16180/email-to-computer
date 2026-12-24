@@ -256,7 +256,7 @@
   <footer>
     The panel never sends mail and never runs the agent itself. Its actions: write config flags,
     start/stop/restart the daemon (launchd), and apply a git update. Daemon state is detected from
-    the process list + launchd. Rough draft — v1.5.0.
+    the process list + launchd. Admin panel.
   </footer>
 </main>
 
@@ -303,11 +303,6 @@ function ago(seconds) {
 function relTime(epoch) {
   if (!epoch) return "—";
   return ago(Math.max(0, Math.round(Date.now() / 1000 - epoch)));
-}
-
-function modeBadge(mode) {
-  const cls = mode === "off" ? "gray" : (mode === "strict" ? "red" : "amber");
-  return `<span class="badge ${cls}">${esc(mode)}</span>`;
 }
 
 async function postFlags(patch) {
@@ -426,7 +421,7 @@ async function loadSessions() {
     const status = s.status
       ? `<span class="badge ${s.status === "error" ? "red" : "gray"}">${esc(s.status)}</span>`
       : '<span class="muted">—</span>';
-    const title = esc(s.title || "").slice(0, 60);
+    const title = esc((s.title || "").slice(0, 60));  // slice raw, then escape
     html += `<tr><td class="mono" title="${esc(s.thread)}">${esc(s.thread.slice(0, 12))}…`
           + (title ? `<br><span class="muted" style="font-size:11px">${title}</span>` : "")
           + `</td><td>${mode}</td><td>${status}</td><td class="muted">${relTime(s.updated)}</td></tr>`;

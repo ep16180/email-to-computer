@@ -1,6 +1,7 @@
 credentials.json
 token.json
 config.json
+config.json.tmp
 sessions.json
 sessions.json.tmp
 send_pending.json
