@@ -4026,6 +4026,31 @@ if _panel_path.exists():
               _pv["panel_password_set"] is True
               and "sup3rs3cret-pw" not in json.dumps(_pv),
               str(_pv.get("panel_password")))
+
+    # write_flags logs every change as an audit trail (old -> new)
+    import logging as _lg
+    with tempfile.TemporaryDirectory() as tdF:
+        fdir = Path(tdF)
+        (fdir / "config.json").write_text(json.dumps({"poll_seconds": 10}))
+
+        class _Cap(_lg.Handler):
+            def __init__(self):
+                super().__init__()
+                self.msgs = []
+
+            def emit(self, record):
+                self.msgs.append(record.getMessage())
+
+        _cap = _Cap()
+        admin_panel.log.addHandler(_cap)
+        try:
+            changes, err = admin_panel.write_flags(fdir, {"poll_seconds": 30})
+        finally:
+            admin_panel.log.removeHandler(_cap)
+        check("write_flags logs flag changes (old -> new)",
+              err is None and any("poll_seconds" in m and "10" in m
+                                  and "30" in m for m in _cap.msgs),
+              str(_cap.msgs))
 else:
     print("  (admin/panel.py absent — skipping panel redaction tests)")
 

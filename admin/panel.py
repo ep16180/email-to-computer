@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import logging
 import os
 import secrets
 import subprocess
@@ -55,6 +56,9 @@ from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path.cwd()
+
+log = logging.getLogger("admin-panel")
+log.setLevel(logging.INFO)  # independent of root config: audit lines always emit
 
 # Mirrors core/config.py DEFAULTS (kept standalone so the panel still works
 # when the daemon's own config import would fail validation).
@@ -384,6 +388,9 @@ def write_flags(root, patch):
         except (TypeError, ValueError) as exc:
             return {}, f"{key}: {exc}"
     updated = dict(current)
+    for key, value in changes.items():
+        log.info("config flag: %s: %r -> %r", key,
+                 current.get(key, DEFAULTS.get(key)), value)
     updated.update(changes)
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -825,6 +832,9 @@ class PanelHandler(BaseHTTPRequestHandler):
     def _cookie(self, name):
         return cookie_value(self.headers.get("Cookie"), name)
 
+    def _client_ip(self):
+        return self.client_address[0] if self.client_address else "?"
+
     def _authenticated(self):
         return session_valid(self._cookie(SESSION_COOKIE))
 
@@ -842,8 +852,9 @@ class PanelHandler(BaseHTTPRequestHandler):
             return None, ({"error": "body must be JSON"}, 400)
 
     def _handle_login(self):
-        ip = self.client_address[0] if self.client_address else "?"
+        ip = self._client_ip()
         if login_throttled(ip):
+            log.info("login THROTTLED for %s", ip)
             self._json({"error": "too many attempts — wait 60 seconds"}, 429)
             return
         body, err = self._read_body(LOGIN_MAX_BODY)
@@ -859,9 +870,11 @@ class PanelHandler(BaseHTTPRequestHandler):
         provided = body.get("password") if isinstance(body, dict) else None
         if not check_password(expected, provided):
             note_login_failure(ip)
+            log.info("login FAILED for %s", ip)
             self._json({"error": "wrong password"}, 401)
             return
         clear_login_failures(ip)
+        log.info("login OK for %s", ip)
         self._send(200, json.dumps({"ok": True}),
                    extra_headers=[("Set-Cookie",
                                    session_cookie(issue_session()))])
@@ -932,12 +945,16 @@ class PanelHandler(BaseHTTPRequestHandler):
                      "/api/daemon/restart"):
             action = route.rsplit("/", 1)[1]
             ok, message, planned = run_daemon_action(action, self.root)
+            log.info("daemon %s from %s: ok=%s — %s", action,
+                     self._client_ip(), ok, message)
             # always 200: the endpoint ran; the outcome is in ok/message
             self._json({"ok": ok, "action": action, "message": message,
                         "status": daemon_status(self.root)})
             return
         if route == "/api/update":
             ok, message, planned = run_update(self.root)
+            log.info("update from %s: ok=%s — %s",
+                     self._client_ip(), ok, message)
             self._json({"ok": ok, "message": message})
             return
         if route != "/api/flags":
@@ -949,8 +966,11 @@ class PanelHandler(BaseHTTPRequestHandler):
             return
         changes, error = write_flags(self.root, patch)
         if error:
+            log.info("flags from %s: REJECTED — %s", self._client_ip(), error)
             self._json({"error": error}, 400)
             return
+        log.info("flags from %s: %s", self._client_ip(),
+                 ", ".join(f"{k}={v!r}" for k, v in changes.items()))
         self._json({"ok": True, "changes": changes,
                     "config": config_view(self.root)})
 
@@ -977,6 +997,11 @@ def main():
                         help="bind to this machine's Tailscale IP "
                              "(tailnet-only access instead of loopback)")
     args = parser.parse_args()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stdout,
+    )
     bind_host = args.host
     if args.tailscale:
         tailnet_ip = tailscale_ipv4()
@@ -993,6 +1018,8 @@ def main():
     if not panel_password(root):
         parser.error("panel_password is not set in config.json — the panel "
                      "refuses to run without a password (set it, then retry)")
+    log.info("panel started: root=%s bind=%s:%d tailscale=%s",
+             root, bind_host, args.port, args.tailscale)
     handler = make_handler(root, args.log)
     server = ThreadingHTTPServer((bind_host, args.port), handler)
     print(f"admin panel: http://{bind_host}:{args.port}  (root={root})",
