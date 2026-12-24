@@ -3981,6 +3981,129 @@ if _panel_path.exists():
          admin_panel._service_loaded,
          admin_panel.time) = _orig_ctl2
 
+    # --- restart safety: never leave a second daemon (all faked, no launchctl) ---
+    _orig_ctl3 = (admin_panel._run, admin_panel._kill_pids,
+                  admin_panel._loop_pids, admin_panel._service_loaded,
+                  admin_panel._service_pid, admin_panel._plist_path,
+                  admin_panel.time)
+    try:
+        class _FakeTime3:
+            time = staticmethod(time.time)
+
+            @staticmethod
+            def sleep(_s):
+                pass
+
+        class _FakeRun3:
+            returncode = 0
+            stderr = ""
+            stdout = ""
+
+        ran_cmds = []
+
+        def _fake_run3(cmd, timeout=30):
+            ran_cmds.append(cmd)
+            return _FakeRun3()
+
+        admin_panel.time = _FakeTime3
+        admin_panel._run = _fake_run3
+        admin_panel._service_loaded = lambda: False
+        admin_panel._service_pid = lambda: None
+        with tempfile.TemporaryDirectory() as tdR:
+            rroot = Path(tdR)
+            plist = rroot / "svc.plist"
+            plist.write_text("x")
+            admin_panel._plist_path = lambda: plist
+            killed = []
+            admin_panel._kill_pids = lambda pids: killed.extend(pids)
+            seq = {"n": 0, "vals": []}
+
+            def pids_seq(root):
+                seq["n"] += 1
+                return seq["vals"][min(seq["n"] - 1, len(seq["vals"]) - 1)]
+
+            admin_panel._loop_pids = pids_seq
+            # case A: fallback survivor dies on SIGTERM -> bootstrap proceeds
+            seq["n"], seq["vals"] = 0, [[4242], [4242], []]
+            ok, msg, _ = admin_panel.run_daemon_action("restart", rroot, False)
+            check("restart: kills fallback survivor before bootstrap",
+                  ok and killed == [4242]
+                  and any(c[:2] == ["launchctl", "bootstrap"] for c in ran_cmds),
+                  f"{ok} {msg} killed={killed} ran={ran_cmds}")
+            # case B: survivor resists SIGTERM -> abort before any launchctl
+            killed.clear()
+            ran_cmds.clear()
+            seq["n"], seq["vals"] = 0, [[4242], [4242], [4242]]
+            ok, msg, _ = admin_panel.run_daemon_action("restart", rroot, False)
+            check("restart: aborts when a survivor resists SIGTERM",
+                  (not ok) and "survived" in msg and killed == [4242]
+                  and not ran_cmds,
+                  f"{ok} {msg} killed={killed} ran={ran_cmds}")
+            # case C: service loaded -> the managed pid is spared, strays die
+            killed.clear()
+            ran_cmds.clear()
+            admin_panel._service_loaded = lambda: True
+            admin_panel._service_pid = lambda: 777
+            seq["n"], seq["vals"] = 0, [[777, 888], [777, 888], [777]]
+            ok, msg, _ = admin_panel.run_daemon_action("restart", rroot, False)
+            check("restart: spares the launchd-managed pid, kills strays",
+                  ok and killed == [888]
+                  and any(c[:2] == ["launchctl", "kickstart"] for c in ran_cmds),
+                  f"{ok} {msg} killed={killed} ran={ran_cmds}")
+    finally:
+        (admin_panel._run, admin_panel._kill_pids, admin_panel._loop_pids,
+         admin_panel._service_loaded, admin_panel._service_pid,
+         admin_panel._plist_path,
+         admin_panel.time) = _orig_ctl3
+
+    # --- write_flags: concurrent writers must not lose updates (_flags_lock) ---
+    import threading as _th
+    with tempfile.TemporaryDirectory() as tdW:
+        wroot = Path(tdW)
+        (wroot / "config.json").write_text(json.dumps({}))
+        orig_read = admin_panel.read_config_file
+
+        def slow_read(root):
+            data = orig_read(root)
+            time.sleep(0.05)  # widen the read-modify-write race window
+            return data
+
+        patches = {
+            "poll_seconds": 15,
+            "terminal_approval_timeout": 300,
+            "approval_timeout": 300,
+            "max_messages_per_pass": 25,
+            "agent_enabled": True,
+            "terminal_enabled": False,
+            "agent_approval_mode": "strict",
+            "terminal_approval_mode": "confirm",
+        }
+        errs = []
+
+        def _writer(key, value):
+            try:
+                _changes, err = admin_panel.write_flags(wroot, {key: value})
+                if err:
+                    errs.append(err)
+            except Exception as exc:  # noqa: BLE001 - recorded, not raised
+                errs.append(repr(exc))
+
+        admin_panel.read_config_file = slow_read
+        try:
+            threads = [_th.Thread(target=_writer, args=(k, v))
+                       for k, v in patches.items()]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            admin_panel.read_config_file = orig_read
+        final = json.loads((wroot / "config.json").read_text())
+        check("write_flags: concurrent writers all land (_flags_lock)",
+              not errs and all(final.get(k) == v
+                               for k, v in patches.items()),
+              f"errs={errs} final={sorted(final)}")
+
     # --- version comparison (pure) ---
     check("version_key parses v1.5.0 / 1.2",
           admin_panel._version_key("v1.5.0") == (1, 5, 0)

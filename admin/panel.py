@@ -443,6 +443,22 @@ def _run(cmd, cwd=None, timeout=30):
         return None
 
 
+def _service_pid():
+    """PID of the launchd-managed daemon (from `launchctl print`), or None."""
+    result = _run(["launchctl", "print", f"gui/{_uid()}/{SERVICE_LABEL}"],
+                  timeout=10)
+    if not result or result.returncode != 0:
+        return None
+    for line in (result.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("pid = "):
+            try:
+                return int(line.split("=", 1)[1].strip())
+            except ValueError:
+                return None
+    return None
+
+
 def _service_loaded():
     """True when the launchd service is loaded in this user's gui domain."""
     result = _run(["launchctl", "print", f"gui/{_uid()}/{SERVICE_LABEL}"])
@@ -535,9 +551,13 @@ def run_daemon_action(action, root, dry_run=False):
         if action == "stop":
             # unreachable via the planner (stop is always launchd mode, whose
             # post-bootout sweep covers the no-plist case); defensive only:
-            # kill, never spawn, on a stop
+            # kill, verify, never spawn, on a stop
             pids = _loop_pids(root)
             _kill_pids(pids)
+            time.sleep(0.5)
+            if _loop_pids(root):
+                return False, ("stop issued but a fallback process survived "
+                               "SIGTERM"), planned
             return True, ("stopped" if pids else "not running"), planned
         _kill_pids(_loop_pids(root))
         time.sleep(1)
@@ -549,6 +569,23 @@ def run_daemon_action(action, root, dry_run=False):
         word = "started" if action == "start" else "restarted"
         ok = bool(_loop_pids(root))
         return ok, (word if ok else f"{word}; not detected yet — check agent.log"), planned
+
+    # ---- restart safety: never leave a second daemon behind ----
+    # Two loop.py instances double-poll the mailbox and send duplicate
+    # replies. Before a launchd restart, terminate any daemon process that
+    # launchd does not own (a leftover process-mode fallback, or a stray
+    # while the service is loaded) and abort if any survive SIGTERM.
+    if action == "restart":
+        managed = _service_pid() if _service_loaded() else None
+        strays = [p for p in _loop_pids(root) if p != managed]
+        if strays:
+            _kill_pids(strays)
+            time.sleep(1)
+            still = [p for p in _loop_pids(root) if p != managed]
+            if still:
+                return False, ("restart aborted: daemon process(es) "
+                               f"survived SIGTERM ({', '.join(map(str, still))})"
+                               " — stop them before restarting"), planned
 
     # ---- launchd ----
     for cmd in planned:

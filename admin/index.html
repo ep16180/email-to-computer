@@ -561,11 +561,14 @@ function colorizeLog(text) {
         return head + `<span class="lg-agent">${esc(m[3])}</span>`;
       }
       inAgent = false;
-      let rest = esc(m[3]);
-      rest = rest.replace(/\(?thread\s+[0-9a-fA-F]{8,}\)?/g,
-        (s) => `<span class="lg-thread">${s}</span>`);
-      rest = rest.replace(/&#39;[^<]*&#39;/g,
-        (s) => `<span class="lg-str">${s}</span>`);
+      // single pass over the escaped line: thread ids and quoted strings in
+      // one scan, so a thread id inside one quoted string cannot desync the
+      // quote boundaries of a later replacement pass
+      const rest = esc(m[3]).replace(
+        /\(?thread\s+[0-9a-fA-F]{8,}\)?|&#39;[^<]*?&#39;/g,
+        (s) => (s.startsWith("&#39;")
+          ? `<span class="lg-str">${s}</span>`
+          : `<span class="lg-thread">${s}</span>`));
       return head + rest;
     }
     if (inAgent) return `<span class="lg-agent">${esc(line)}</span>`;
