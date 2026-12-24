@@ -312,7 +312,9 @@ under `terminal_approval_mode: "strict"` the command first waits for your YES, a
 Details: each message gets a **fresh** `/bin/bash` shell in the agent workspace
 (`agent_cwd`) — `cd` does not persist between messages; stdout+stderr are merged and
 capped at 64 KB (head+tail kept, captured with bounded memory); commands are killed after
-`terminal_timeout` seconds (default 120) — the whole process group. A trailing signature
+`terminal_timeout` seconds (default 120) — the whole process group. Background jobs that
+inherit the output pipe keep the wait alive until they exit or the timeout kills the
+group. A trailing signature
 (`signature_suffix`) is stripped from terminal bodies; attachments are ignored in
 terminal mode. Terminal mode works on either backend and survives `/new` in the thread
 (it is dropped when the thread mapping is deleted, e.g. by `/delete`). With

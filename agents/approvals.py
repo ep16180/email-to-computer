@@ -79,7 +79,8 @@ class ApprovalsManager:
 
     def cleanup(self):
         """Remove leftover request/decision files (call after the run ends)."""
-        for path in list(self.dir.glob("*.json")) + list(self.dir.glob("*.decision")):
+        for path in list(self.dir.glob("*.json")) + list(self.dir.glob("*.decision")) \
+                + list(self.dir.glob("*.tmp")):
             try:
                 path.unlink()
             except OSError:
@@ -112,22 +113,32 @@ class ApprovalsManager:
             self._emailed.add(rid)  # only after a successful parse
             self._counter += 1
             lead = request.get("title") or "The agent wants to run:"
+            window = (f"{int(self.timeout // 60)} minute(s)"
+                      if self.timeout >= 60 else f"{int(self.timeout)} second(s)")
+            tool_input = request.get("tool_input") or {}
+            if not isinstance(tool_input, dict):
+                tool_input = {}
             if request.get("tool_name") == "terminal":
                 # the full command must be visible before a YES: a silent
                 # prefix truncation could approve unseen command text
-                command = str((request.get("tool_input") or {}).get("command") or "")
+                command = str(tool_input.get("command") or "")
                 if len(command) > 8000:
                     command = command[:8000] + "\n...[command truncated]"
                 detail = f"terminal command:\n{command}"
+            elif request.get("tool_name") == "Bash":
+                # same rule as terminal: show the whole shell command
+                command = str(tool_input.get("command") or "")
+                if len(command) > 8000:
+                    command = command[:8000] + "\n...[command truncated]"
+                detail = f"Bash command:\n{command}"
             else:
                 detail = (f"{request.get('tool_name', '?')}: "
-                          f"{parse.summarize_tool_input(request.get('tool_input'), 400)}")
+                          f"{parse.summarize_tool_input(tool_input, 400)}")
             body = (
                 f"[approval {self._counter}] {lead}\n\n"
                 f"{detail}\n\n"
                 f"Reply YES to allow, NO to block.\n"
-                f"No reply within {int(self.timeout // 60) or 1} minute(s) "
-                f"→ blocked for safety."
+                f"No reply within {window} → blocked for safety."
             )
             try:
                 gmail.send_reply(self.svc, self.to_addr, self.subject, body,

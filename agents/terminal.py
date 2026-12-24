@@ -15,7 +15,8 @@ the reply keeps head+tail with a truncation note. A timeout or /stop kills
 the whole process group — including background children that outlive the
 shell and hold the output pipe open. Limitation: a command can detach
 children with setsid; those escape the process-group kill (no cgroups on
-macOS) — the timeout still bounds how long they can run.
+macOS) — the timeout still bounds how long the daemon waits; a detached
+child can outlive it and leave one blocked reader thread until it exits.
 """
 import logging
 import os

@@ -55,12 +55,19 @@ def extract_attachments(msg):
 
 
 def summarize_tool_input(inp, limit=150):
-    """One-line human summary of a tool call's input dict (for logs/emails)."""
+    """One-line human summary of a tool call's input dict (for logs/emails).
+
+    Long dict values are cut with an explicit truncation marker so a reader
+    can never mistake a prefix for the full input.
+    """
     if not isinstance(inp, dict):
         return str(inp)[:limit]
     for key in ("command", "file_path", "pattern", "url", "query", "prompt", "path"):
         if key in inp:
-            return f"{key}={str(inp[key])[:limit]!r}"
+            text = str(inp[key])
+            if len(text) > limit:
+                text = text[:limit] + "...[truncated]"
+            return f"{key}={text!r}"
     return str(inp)[:limit]
 
 

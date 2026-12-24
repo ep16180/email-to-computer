@@ -3434,6 +3434,26 @@ check("message_has_token body+subject",
       and core_parse.message_has_token("", "Re: tok123", "tok123"))
 check("message_has_token rejects missing",
       not core_parse.message_has_token("run", "s", "tok123"))
+check("summarize_tool_input marks truncation",
+      "...[truncated]" in core_parse.summarize_tool_input(
+          {"command": "x" * 500}, 400))
+# startup cleanup of stale gate files (loop.py helper)
+import loop as loop_mod
+with tempfile.TemporaryDirectory() as tdLC:
+    orig_dir_lc = core_config.APPROVALS_DIR
+    core_config.APPROVALS_DIR = Path(tdLC)
+    try:
+        d = Path(tdLC)
+        (d / "a.json").write_text("{}")
+        (d / "b.decision").write_text("allow")
+        (d / "c.tmp").write_text("x")
+        (d / "keep.txt").write_text("x")
+        loop_mod.cleanup_stale_approvals()
+        check("startup cleanup removes gate files incl tmp",
+              not (d / "a.json").exists() and not (d / "b.decision").exists()
+              and not (d / "c.tmp").exists() and (d / "keep.txt").exists())
+    finally:
+        core_config.APPROVALS_DIR = orig_dir_lc
 # approval mode defaults + legacy alias
 check("approval modes default off",
       core_config.DEFAULTS["agent_approval_mode"] == "off"
@@ -3442,27 +3462,43 @@ check("agent/terminal enabled by default",
       core_config.DEFAULTS["agent_enabled"] is True
       and core_config.DEFAULTS["terminal_enabled"] is True)
 with tempfile.TemporaryDirectory() as tdL:
-    orig_cfg_file = core_config.CONFIG_FILE
-    core_config.CONFIG_FILE = Path(tdL) / "config.json"
+    cfg_path = Path(tdL) / "config.json"
+    cfg_path.write_text(json.dumps({"approval_mode": "confirm"}))
+    cfg = core_config.load_config(path=cfg_path)
+    check("legacy approval_mode aliases agent_approval_mode",
+          cfg["agent_approval_mode"] == "confirm",
+          str(cfg.get("agent_approval_mode")))
+    cfg_path.write_text(json.dumps({"agent_approval_mode": "strict"}))
+    cfg = core_config.load_config(path=cfg_path)
+    check("agent_approval_mode strict read",
+          cfg["agent_approval_mode"] == "strict")
+    cfg_path.write_text(json.dumps({
+        "approval_mode": "confirm", "agent_approval_mode": "strict"}))
+    cfg = core_config.load_config(path=cfg_path)
+    check("agent_approval_mode wins over legacy alias",
+          cfg["agent_approval_mode"] == "strict",
+          str(cfg.get("agent_approval_mode")))
+    # config validation: bad values are rejected with a clean message
+    for bad_cfg, label in (
+            ({"agent_approval_mode": "stirct"}, "invalid approval mode"),
+            ({"terminal_approval_mode": "stirct"}, "invalid terminal mode"),
+            ({"terminal_approval_timeout": "abc"}, "non-numeric terminal timeout"),
+            ({"terminal_approval_timeout": 0}, "non-positive terminal timeout"),
+            ({"command_token": "short"}, "short command_token")):
+        cfg_path.write_text(json.dumps(bad_cfg))
+        try:
+            core_config.load_config(path=cfg_path)
+            check(f"config validation: {label} rejected", False)
+        except SystemExit:
+            check(f"config validation: {label} rejected", True)
+    cfg_path.write_text(json.dumps({}))
     try:
-        core_config.CONFIG_FILE.write_text(json.dumps({"approval_mode": "confirm"}))
-        cfg = core_config.load_config()
-        check("legacy approval_mode aliases agent_approval_mode",
-              cfg["agent_approval_mode"] == "confirm",
-              str(cfg.get("agent_approval_mode")))
-        core_config.CONFIG_FILE.write_text(
-            json.dumps({"agent_approval_mode": "strict"}))
-        cfg = core_config.load_config()
-        check("agent_approval_mode strict read",
-              cfg["agent_approval_mode"] == "strict")
-        core_config.CONFIG_FILE.write_text(json.dumps({
-            "approval_mode": "confirm", "agent_approval_mode": "strict"}))
-        cfg = core_config.load_config()
-        check("agent_approval_mode wins over legacy alias",
-              cfg["agent_approval_mode"] == "strict",
-              str(cfg.get("agent_approval_mode")))
-    finally:
-        core_config.CONFIG_FILE = orig_cfg_file
+        cfg = core_config.load_config(path=cfg_path)
+        check("config validation: empty config loads defaults",
+              cfg["agent_approval_mode"] == "off"
+              and cfg["terminal_approval_timeout"] == 600)
+    except SystemExit:
+        check("config validation: empty config loads defaults", False)
 # terminal decision wait: allow / deny / timeout (fail-closed)
 with tempfile.TemporaryDirectory() as tdA:
     dA = Path(tdA)
@@ -3688,6 +3724,69 @@ with tempfile.TemporaryDirectory() as tdS:
             dispatch.TERMINAL_APPROVAL_TIMEOUT = orig_term_to_y
             dispatch.COMMAND_TOKEN = orig_tok_y
             agent_approvals.COMMAND_TOKEN = orig_ap_tok_y
+        # agent Bash approval emails show the full command; other tools get
+        # an explicit truncation marker; malformed inputs don't crash
+        with tempfile.TemporaryDirectory() as tdB:
+            mgr = agent_approvals.ApprovalsManager(
+                FakeSvcCmd(), LABELS, SENDER, "subj", "t-B", "", "",
+                Path(tdB), 600)
+            (Path(tdB) / "b1.json").write_text(json.dumps({
+                "request_id": "b1", "tool_name": "Bash",
+                "tool_input": {"command": "echo " + "z" * 500}}))
+            sec_sends.clear()
+            mgr._handle_new_requests()
+            check("agent Bash approval email shows full command",
+                  any(("z" * 500) in b for _, b in sec_sends),
+                  str(sec_sends)[:200])
+            (Path(tdB) / "b2.json").write_text(json.dumps({
+                "request_id": "b2", "tool_name": "shell",
+                "tool_input": {"command": "echo " + "z" * 500}}))
+            sec_sends.clear()
+            mgr._handle_new_requests()
+            check("non-Bash long input marked truncated",
+                  any("...[truncated]" in b for _, b in sec_sends),
+                  str(sec_sends)[:200])
+            (Path(tdB) / "b3.json").write_text(json.dumps({
+                "request_id": "b3", "tool_name": "terminal",
+                "tool_input": "not-a-dict"}))
+            sec_sends.clear()
+            mgr._handle_new_requests()
+            check("malformed tool_input does not crash approval email",
+                  len(sec_sends) == 1, str(sec_sends)[:200])
+        # transient Gmail fetch error -> retry next pass, no FAILED label
+        TermBackend.RAN = []
+        svcR = FakeSvcCmd()
+        svcR.u.msgs.raws["r1"] = cmd_msg_raw("hello")
+        svcR.u.msgs.threads["r1"] = "t-R"
+        orig_msgs_get = svcR.u.msgs.get
+        calls = {"n": 0}
+        def flaky_get(userId, id, format):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("gmail transient")
+            return orig_msgs_get(userId, id, format)
+        svcR.u.msgs.get = flaky_get
+        dispatch.handle_message(svcR, {"id": "r1"}, LABELS, {}, TermBackend)
+        check("transient fetch error: no FAILED label",
+              svcR.u.msgs.labeled == [], str(svcR.u.msgs.labeled))
+        dispatch.handle_message(svcR, {"id": "r1"}, LABELS, {}, TermBackend)
+        check("transient fetch error: retry succeeds next pass",
+              calls["n"] == 2 and TermBackend.RAN
+              and svcR.u.msgs.labeled == [("r1", "P")],
+              f"{calls} {svcR.u.msgs.labeled}")
+        # the daemon's own messages are never processed (no notice loops)
+        orig_from_s = dispatch.FROM_ADDRESS
+        dispatch.FROM_ADDRESS = SENDER
+        try:
+            TermBackend.RAN = []
+            r, svcF = run_sec_cmd("do a task", "t-F2", {})
+            check("own messages skipped without notice loop",
+                  TermBackend.RAN == [] and r == []
+                  and svcF.u.msgs.labeled
+                  and svcF.u.msgs.labeled[-1][1] == "P",
+                  f"{TermBackend.RAN} {r} {svcF.u.msgs.labeled}")
+        finally:
+            dispatch.FROM_ADDRESS = orig_from_s
         # enter/exit banners carry the NEW mode in their footer badge
         tsB = {}
         r, _ = run_sec_cmd("/terminal", "t-B", tsB)

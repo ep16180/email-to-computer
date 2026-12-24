@@ -98,6 +98,16 @@ def poll_once(svc, labels, thread_sessions, backend):
             log.exception("unhandled error processing message %s", ref.get("id"))
 
 
+def cleanup_stale_approvals():
+    """Remove stale gate files from a previous run/crash (*.json, *.decision,
+    *.tmp). Called at startup whenever either approval mode is active, so a
+    crashed daemon can never leave requests that get re-emailed or answered."""
+    for stale in list(config.APPROVALS_DIR.glob("*.json")) + list(
+            config.APPROVALS_DIR.glob("*.decision")) + list(
+            config.APPROVALS_DIR.glob("*.tmp")):
+        stale.unlink(missing_ok=True)
+
+
 def main():
     handlers = [logging.StreamHandler(sys.stderr)]
     if config.CFG.get("log_file"):
@@ -153,9 +163,7 @@ def main():
     if agent_gated or terminal_gated:
         # stale gate files from a crash must never be re-emailed or answered:
         # clean whenever EITHER approval mode is active, on any backend
-        for stale in list(config.APPROVALS_DIR.glob("*.json")) + list(
-                config.APPROVALS_DIR.glob("*.decision")):
-            stale.unlink(missing_ok=True)
+        cleanup_stale_approvals()
     if agent_gated:
         if not backend.supports_approvals:
             log.warning("agent_approval_mode=%s has no effect with the %s backend — "

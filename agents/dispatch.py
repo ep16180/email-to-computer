@@ -58,8 +58,8 @@ from agents.approvals import ApprovalsManager
 from core import gmail, parse, pending, runstate, sessions, version
 from core.config import (ALLOWED_SENDERS, AGENT_APPROVAL_MODE, AGENT_ENABLED,
                          APPROVAL_TIMEOUT, APPROVALS_DIR, ATTACHMENT_DIR,
-                         COMMAND_TOKEN, FAILED_LABEL, MAX_SEND_ATTEMPTS,
-                         PROCESSED_LABEL, PROGRESS_UPDATES,
+                         COMMAND_TOKEN, FAILED_LABEL, FROM_ADDRESS,
+                         MAX_SEND_ATTEMPTS, PROCESSED_LABEL, PROGRESS_UPDATES,
                          PROGRESS_BATCH_EVENTS, PROGRESS_FLUSH_SECONDS,
                          SIGNATURE_SUFFIX, STATUS_LABELS, TERMINAL_APPROVAL_MODE,
                          TERMINAL_APPROVAL_TIMEOUT, TERMINAL_ENABLED)
@@ -168,9 +168,14 @@ def _request_terminal_approval(svc, labels, sender_addr, subject, thread_id,
     APPROVALS_DIR.mkdir(parents=True, exist_ok=True)
     # never re-email or answer stale requests from a previous run/crash
     for stale in list(APPROVALS_DIR.glob("*.json")) + list(
-            APPROVALS_DIR.glob("*.decision")):
+            APPROVALS_DIR.glob("*.decision")) + list(APPROVALS_DIR.glob("*.tmp")):
         stale.unlink(missing_ok=True)
-    manager.start()
+    try:
+        manager.start()
+    except Exception as exc:
+        # transient Gmail/API failure while snapshoting the thread: retry on
+        # the next pass instead of labeling the message FAILED
+        raise _RetryLater(f"approval manager start failed: {exc}")
     rid = uuid.uuid4().hex[:12]
     request_path = APPROVALS_DIR / f"{rid}.json"
     try:
@@ -346,6 +351,12 @@ def _handle_message(svc, ref, labels, thread_sessions, backend):
     sender_addr = parseaddr(msg.get("From", ""))[1].lower()
     if sender_addr not in ALLOWED_SENDERS:
         log.info("skipping message from non-allowlisted sender %r", sender_addr)
+        gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
+        return
+    if FROM_ADDRESS and sender_addr == FROM_ADDRESS.lower():
+        # the daemon's own replies must never be processed as commands: with
+        # a token configured they would otherwise trigger notice loops
+        log.info("skipping own message %s", msg_id)
         gmail.mark_message(svc, msg_id, labels[PROCESSED_LABEL])
         return
 

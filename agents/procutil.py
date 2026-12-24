@@ -8,6 +8,7 @@ import logging
 import os
 import selectors
 import signal
+import time
 
 log = logging.getLogger("email-agent")
 
@@ -47,8 +48,13 @@ def iter_stdout_lines(proc):
     sel = selectors.DefaultSelector()
     sel.register(proc.stdout, selectors.EVENT_READ)
     pending = b""
+    exit_at = None
     try:
         while True:
+            if proc.poll() is not None and exit_at is None:
+                exit_at = time.monotonic()
+            if exit_at is not None and time.monotonic() - exit_at > 2:
+                break  # direct child gone: don't follow detached writers forever
             if not sel.select(0.5):
                 if proc.poll() is not None:
                     break  # exited and no more output on the pipe

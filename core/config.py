@@ -86,11 +86,14 @@ DEFAULTS = {
 }
 
 
-def load_config():
+def load_config(path=None):
+    """Load config.json (or `path`). Validates security-relevant values and
+    raises SystemExit with a clear message on invalid ones."""
     cfg = dict(DEFAULTS)
-    if CONFIG_FILE.exists():
+    config_path = Path(path) if path else CONFIG_FILE
+    if config_path.exists():
         try:
-            user_cfg = json.loads(CONFIG_FILE.read_text())
+            user_cfg = json.loads(config_path.read_text())
         except json.JSONDecodeError as exc:
             raise SystemExit(f"config.json is not valid JSON: {exc}")
         for key in user_cfg:
@@ -107,6 +110,24 @@ def load_config():
     else:
         print("warning: no config.json found; using defaults "
               "(allowed_senders is empty — the agent will refuse to run)", file=sys.stderr)
+    for key in ("agent_approval_mode", "terminal_approval_mode"):
+        value = str(cfg[key]).lower()
+        if value not in ("off", "confirm", "strict"):
+            raise SystemExit(f"config.json: {key} must be one of "
+                             f"off/confirm/strict, got {value!r}")
+        cfg[key] = value
+    timeout = cfg.get("terminal_approval_timeout")
+    try:
+        cfg["terminal_approval_timeout"] = (int(timeout)
+                                            if timeout is not None else 600)
+    except (TypeError, ValueError):
+        raise SystemExit("config.json: terminal_approval_timeout must be a "
+                         "number of seconds")
+    if cfg["terminal_approval_timeout"] <= 0:
+        raise SystemExit("config.json: terminal_approval_timeout must be a "
+                         "positive number of seconds")
+    if cfg.get("command_token") and len(str(cfg["command_token"]).strip()) < 8:
+        raise SystemExit("config.json: command_token must be at least 8 characters")
     return cfg
 
 
@@ -137,15 +158,10 @@ QWEN_TIMEOUT = int(CFG["qwen_timeout"])
 MAX_MESSAGES_PER_PASS = int(CFG["max_messages_per_pass"])
 MAX_SEND_ATTEMPTS = int(CFG["max_send_attempts"])
 PROGRESS_UPDATES = str(CFG["progress_updates"]).lower()
-AGENT_APPROVAL_MODE = str(CFG["agent_approval_mode"]).lower()
+AGENT_APPROVAL_MODE = CFG["agent_approval_mode"]
 APPROVAL_MODE = AGENT_APPROVAL_MODE  # deprecated alias (legacy config name)
-TERMINAL_APPROVAL_MODE = str(CFG["terminal_approval_mode"]).lower()
-_terminal_approval_timeout = CFG.get("terminal_approval_timeout")
-TERMINAL_APPROVAL_TIMEOUT = (int(_terminal_approval_timeout)
-                             if _terminal_approval_timeout is not None else 600)
-if TERMINAL_APPROVAL_TIMEOUT <= 0:
-    raise SystemExit("config.json: terminal_approval_timeout must be a "
-                     "positive number of seconds")
+TERMINAL_APPROVAL_MODE = CFG["terminal_approval_mode"]
+TERMINAL_APPROVAL_TIMEOUT = CFG["terminal_approval_timeout"]
 APPROVAL_TOOLS = [str(t) for t in CFG["approval_tools"]]
 APPROVAL_TIMEOUT = int(CFG["approval_timeout"])
 OPENCODE_TIMEOUT = int(CFG["opencode_timeout"] or CFG["qwen_timeout"])
