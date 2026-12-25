@@ -921,16 +921,44 @@ PREVIEW_CSP = "sandbox allow-scripts"
 
 def preview_base(root):
     """Directory /preview serves: config preview_root, else the agent
-    workspace (agent_cwd). Resolved; None when missing or not a directory."""
+    workspace (agent_cwd). Resolved; None when missing or not a directory.
+    RuntimeError is caught too: Path.resolve() raises it on symlink loops."""
     cfg = read_config_file(root)
     value = str(cfg.get("preview_root") or "").strip()
     if not value:
         value = str(cfg.get("agent_cwd") or "~/email-agent-workspace")
     try:
         path = Path(value).expanduser().resolve()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
     return path if path.is_dir() else None
+
+
+_preview_pins = {}  # project root str -> (base_path, base_fd), pinned once
+
+
+def preview_base_pair(root):
+    """(base_path, pinned_fd) for the preview root, or (None, None).
+
+    The directory fd is opened ONCE per project root and held for the
+    process lifetime: a later rename/symlink swap of the configured path
+    cannot redirect the preview walk, because every open is anchored to the
+    pinned inode (dir_fd), not to the mutable path. Restarting the panel
+    re-pins."""
+    key = str(root)
+    cached = _preview_pins.get(key)
+    if cached is not None:
+        return cached
+    path = preview_base(root)
+    if path is None:
+        return (None, None)
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
+    except (OSError, RuntimeError, ValueError):
+        return (None, None)
+    cached = (path, fd)
+    _preview_pins[key] = cached
+    return cached
 
 
 def resolve_preview_path(base, rel):
@@ -948,31 +976,51 @@ def resolve_preview_path(base, rel):
     return candidate, None
 
 
-def _open_component_safely(root, parts):
-    """openat-style walk from a directory fd: every component is opened
-    relative to the previous fd with O_NOFOLLOW, so a symlink swapped in
-    ANY position of the path fails the open instead of being followed.
-    Empty parts returns the root's own fd. The caller closes the fd."""
-    current = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)
+def _walk_from_fd(root_fd, parts):
+    """openat-style walk from an ALREADY-OPEN directory fd: every component
+    is opened relative to the previous fd with O_NOFOLLOW, so a symlink
+    swapped in ANY position of the path fails the open instead of being
+    followed. The root fd is never closed here (it is pinned); intermediate
+    fds are closed on success and failure; the returned final fd belongs to
+    the caller."""
     if not parts:
-        return current
+        raise ValueError("empty path")
+    owned = []
+    current = root_fd
     try:
         for part in parts[:-1]:
             child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY,
                             dir_fd=current)
-            os.close(current)
+            owned.append(child)
             current = child
         final = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current)
-        os.close(current)
         return final
-    except BaseException:
-        os.close(current)
-        raise
+    finally:
+        for fd in owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _entry_kind(st, name):
+    """("dir"|"link"|suffix-kind, size) from an lstat result — symlinks are
+    MARKED, never followed: a listing must not disclose the type/size of an
+    outside symlink target (clicking one is rejected by the walk anyway)."""
+    mode = st.st_mode
+    if stat.S_ISLNK(mode):
+        return ("link", 0)
+    if stat.S_ISDIR(mode):
+        return ("dir", 0)
+    if stat.S_ISREG(mode):
+        return (Path(name).suffix.lstrip(".").lower() or "file", st.st_size)
+    return ("file", 0)
 
 
 def _preview_listing_entries(fd):
-    """[(name, is_dir, size)] for a directory fd — dirs first, case-insensitive,
-    dotfiles skipped. None when the fd cannot be listed."""
+    """[(name, kind, size)] for a directory fd — dirs first, case-insensitive,
+    dotfiles skipped, symlinks marked (not followed). None when the fd
+    cannot be listed."""
     try:
         names = os.listdir(fd)
     except OSError:
@@ -982,18 +1030,18 @@ def _preview_listing_entries(fd):
         if name.startswith("."):
             continue
         try:
-            st = os.stat(name, dir_fd=fd)
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except OSError:
             continue
-        entries.append((name, stat.S_ISDIR(st.st_mode),
-                        st.st_size if stat.S_ISREG(st.st_mode) else 0))
-    entries.sort(key=lambda e: (not e[1], e[0].lower()))
+        kind, size = _entry_kind(st, name)
+        entries.append((name, kind, size))
+    entries.sort(key=lambda e: (e[1] != "dir", e[0].lower()))
     return entries
 
 
 def _render_listing(rel, entries):
     """Static HTML listing for `rel` (a base-relative path, "." = root) from
-    pre-sorted (name, is_dir, size) entries. No scripts."""
+    pre-sorted (name, kind, size) entries. No scripts."""
     def esc(text):
         return _html_escape(str(text))
 
@@ -1004,16 +1052,17 @@ def _render_listing(rel, entries):
         up = "/preview/" + "/".join(quote(seg) for seg in parent.split("/") if seg)
         rows.append(f'<li><a href="{up or "/preview/"}">↑ ..</a></li>')
     shown = 0
-    for name, is_dir, size in entries:
+    for name, kind, size in entries:
         shown += 1
         if shown > PREVIEW_LIST_LIMIT:
             rows.append('<li class="muted">… more entries omitted</li>')
             break
         href = "/preview/" + "/".join(quote(seg) for seg in rel_parts + [name])
-        if is_dir:
+        if kind == "dir":
             meta = '<span class="t">dir</span>'
+        elif kind == "link":
+            meta = '<span class="t">link</span>'
         else:
-            kind = Path(name).suffix.lstrip(".").lower() or "file"
             meta = (f'<span class="t">{esc(kind)}</span>'
                     f'<span class="s">{size:,} B</span>')
         rows.append(f'<li><a href="{href}">{esc(name)}</a>{meta}</li>')
@@ -1041,7 +1090,7 @@ def _render_listing(rel, entries):
 
 def render_preview_listing(base, target):
     """Path-based listing builder (kept for tests/standalone use); the
-    request handler builds entries from an opened directory fd instead."""
+    request handler builds entries from the PINNED directory fd instead."""
     rel = str(target.relative_to(base))
     try:
         children = sorted(target.iterdir(),
@@ -1053,17 +1102,12 @@ def render_preview_listing(base, target):
         if child.name.startswith("."):
             continue
         try:
-            is_dir = child.is_dir()
+            st = child.lstat()  # symlinks are marked, never followed
         except OSError:
             continue
-        if is_dir:
-            size = 0
-        else:
-            try:
-                size = child.stat().st_size
-            except OSError:
-                size = 0
-        entries.append((child.name, is_dir, size))
+        kind, size = _entry_kind(st, child.name)
+        entries.append((child.name, kind, size))
+    entries.sort(key=lambda e: (e[1] != "dir", e[0].lower()))
     return _render_listing(rel, entries)
 
 
@@ -1164,8 +1208,8 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     def _handle_preview(self):
         ip = self._client_ip()
-        base = preview_base(self.root)
-        if base is None:
+        base, base_fd = preview_base_pair(self.root)
+        if base is None or base_fd is None:
             self._preview_error(404, "preview root not configured or missing")
             return
         route = urlparse(self.path)
@@ -1181,10 +1225,16 @@ class PanelHandler(BaseHTTPRequestHandler):
         if len(parts) > 64:
             self._preview_error(404, "path too deep")
             return
-        # component-safe walk from the base directory fd: a symlink swapped
-        # in anywhere along the path fails the open instead of being followed
+        # component-safe walk from the PINNED root fd: a symlink swapped in
+        # anywhere along the path (including the root directory itself)
+        # cannot redirect the walk — every open is anchored to the inode
         try:
-            fd = _open_component_safely(base, parts)
+            if parts:
+                fd = _walk_from_fd(base_fd, parts)
+                own_fd = True
+            else:
+                fd = base_fd      # pinned root fd — must NOT be closed here
+                own_fd = False
         except (OSError, ValueError, RuntimeError) as exc:
             log.info("preview %r REJECTED (%s) from %s", rel[:200], exc, ip)
             self._preview_error(404, "not found")
@@ -1229,7 +1279,8 @@ class PanelHandler(BaseHTTPRequestHandler):
             self._preview_error(404, "not found")
             return
         finally:
-            os.close(fd)
+            if own_fd:
+                os.close(fd)
         name = parts[-1] if parts else ""
         if Path(name).suffix.lower() in (".html", ".htm"):
             ctype = "text/html"

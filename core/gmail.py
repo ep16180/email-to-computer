@@ -117,37 +117,61 @@ _INLINE_IMAGE_SUBTYPES = ("png", "jpeg", "gif", "webp")
 _INLINE_READ_CHUNK = 64 * 1024
 
 
+_image_root_cache = None  # pinned (path, fd) — see _image_root()
+
+
 def _image_root():
-    """Trusted workspace root for send-time image containment.
+    """(path, fd) for the trusted workspace root.
 
     Bound to the daemon's own config — NEVER to the pending entry (a stored
     dict is mutable/tamperable, and entries from before this check existed
-    carry no root at all). Legacy and forged entries alike are validated
-    against this root; an image outside it is skipped, the reply still sends.
+    carry no root at all). The directory fd is opened ONCE and held for the
+    process lifetime: a later rename/symlink swap of the configured path
+    cannot redirect any walk, because every open is anchored to the pinned
+    inode (dir_fd), not to the mutable path. The path recorded at pin time
+    is the containment reference for entry paths (dispatch stores resolved
+    paths). Returns (None, None) when the root directory is unavailable —
+    images are then skipped, replies still send.
     """
-    return Path(AGENT_CWD).resolve()
+    global _image_root_cache
+    if _image_root_cache is None:
+        try:
+            path = Path(AGENT_CWD)
+            resolved = path.resolve()
+            # symlinks ARE followed at pin time: the process-start state is
+            # trusted, and the fd pins whatever it resolves to
+            fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
+        except (OSError, RuntimeError, ValueError):
+            return (None, None)  # not cached: a later call may retry
+        _image_root_cache = (resolved, fd)
+    return _image_root_cache
 
 
-def _open_component_safely(root, parts):
-    """openat-style walk: every path component is opened relative to the
-    previous directory fd with O_NOFOLLOW, so a symlink swapped in ANY
-    position of the path (not just the final component) fails the open
-    instead of being followed. Returns the final component's fd; the caller
-    closes it. On failure the intermediate fds are closed and the error
-    propagates."""
-    current = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)
+def _walk_from_fd(root_fd, parts):
+    """openat-style walk from an ALREADY-OPEN directory fd: every component
+    is opened relative to the previous fd with O_NOFOLLOW, so a symlink
+    swapped in ANY position of the path fails the open instead of being
+    followed. The root fd is never closed here (it may be pinned); the
+    intermediate fds are closed on success and failure; the returned final
+    fd belongs to the caller."""
+    if not parts:
+        raise ValueError("empty path")
+    owned = []
+    current = root_fd
     try:
         for part in parts[:-1]:
             child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY,
                             dir_fd=current)
-            os.close(current)
+            owned.append(child)
             current = child
         final = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current)
-        os.close(current)
         return final
-    except BaseException:
-        os.close(current)
-        raise
+    finally:
+        for fd in owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _read_inline_image(img):
@@ -155,14 +179,14 @@ def _read_inline_image(img):
 
     dispatch validated the file when the reply was built, but the pending
     store can retry a send much later — in between, the file (or a symlink
-    swapped in its place, at any depth) can change. So the send-time read
-    repeats the gates against TRUSTED state: containment against the config
-    bound workspace root (never the entry's own fields), a component-safe
-    O_NOFOLLOW openat walk from that root, a regular-file + size check
-    BEFORE any bulk read, a chunked read with a hard cap, and a magic-byte
-    recheck that the bytes really are the claimed image type. Returns the
-    bytes, or None when the image must be skipped (a bad image never sinks
-    the reply).
+    swapped in its place, at any depth — including the root itself) can
+    change. So the send-time read repeats the gates against TRUSTED state:
+    containment against the PINNED config-bound workspace root (never the
+    entry's own fields), a component-safe O_NOFOLLOW openat walk from the
+    pinned root fd, a regular-file + size check BEFORE any bulk read, a
+    chunked read with a hard cap, and a magic-byte recheck that the bytes
+    really are the claimed image type. Returns the bytes, or None when the
+    image must be skipped (a bad image never sinks the reply).
     """
     path = str(img.get("path") or "")
     mime = str(img.get("mime") or "")
@@ -170,7 +194,11 @@ def _read_inline_image(img):
     if maintype != "image" or subtype not in _INLINE_IMAGE_SUBTYPES:
         log.warning("inline image %s: unsupported mime %r; skipping", path, mime)
         return None
-    root = _image_root()
+    root, root_fd = _image_root()
+    if root_fd is None:
+        log.warning("inline image %s: workspace root unavailable; skipping",
+                    path)
+        return None
     try:
         p = Path(path)
         if not p.is_absolute() or not p.is_relative_to(root):
@@ -181,7 +209,7 @@ def _read_inline_image(img):
         if not rel_parts or ".." in rel_parts:
             log.warning("inline image %s: invalid relative path; skipping", path)
             return None
-        fd = _open_component_safely(root, rel_parts)
+        fd = _walk_from_fd(root_fd, rel_parts)
     except (OSError, ValueError, RuntimeError) as exc:
         # ELOOP (swapped/looping symlinks), ENOTDIR, EISDIR, bad paths —
         # skip this image, keep delivering the reply

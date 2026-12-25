@@ -4437,11 +4437,13 @@ finally:
 
 # ---------- send_reply: inline CID images ----------
 print("[send_reply images]")
-# send-time containment binds to the daemon config (gmail._image_root):
-# point it at the test workspace for this section
+# send-time containment binds to the daemon config (gmail._image_root,
+# which now returns a PINNED (path, fd) pair): point it at the test
+# workspace for this section
 _orig_img_root = core_gmail._image_root
 with tempfile.TemporaryDirectory() as td:
-    core_gmail._image_root = lambda td=td: Path(td)
+    _root_fd_s = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
+    core_gmail._image_root = lambda: (Path(td), _root_fd_s)
     img = Path(td) / "chart.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
     svc = FakeSvc()
@@ -4487,6 +4489,7 @@ with tempfile.TemporaryDirectory() as td:
           and not [p for p in out.walk() if p.get_content_maintype() == "image"],
           out.get_content_type())
 core_gmail._image_root = _orig_img_root
+os.close(_root_fd_s)
 
 # ---------- dispatch: inline image validation ----------
 print("[dispatch image validation]")
@@ -4590,9 +4593,11 @@ with tempfile.TemporaryDirectory() as td:
              "mime": "image/png"}
     outside = (Path(td) / "outside.png").resolve()
     outside.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
-    # round 6: containment binds to the CONFIG root, never entry fields
+    # round 6/7: containment binds to the CONFIG root (pinned path+fd),
+    # never entry fields
     _orig_root2 = core_gmail._image_root
-    core_gmail._image_root = lambda: ws
+    _root_fd2 = os.open(str(ws), os.O_RDONLY | os.O_DIRECTORY)
+    core_gmail._image_root = lambda: (ws, _root_fd2)
 
     def _sent_images(inline):
         svc = FakeSvc()
@@ -4628,6 +4633,7 @@ with tempfile.TemporaryDirectory() as td:
     imgs, _ = _sent_images([entry])
     check("fix2: valid image still attaches at send", len(imgs) == 1)
     core_gmail._image_root = _orig_root2
+    os.close(_root_fd2)
 
 # ---------- round-6 verification fixes ----------
 print("[round6 fixes]")
@@ -4649,7 +4655,8 @@ with tempfile.TemporaryDirectory() as td:
                  if p.get_content_type() == "image/png"], parsed, rawb)
 
     _orig_root6 = core_gmail._image_root
-    core_gmail._image_root = lambda: ws
+    _root_fd6 = os.open(str(ws), os.O_RDONLY | os.O_DIRECTORY)
+    core_gmail._image_root = lambda: (ws, _root_fd6)
     try:
         # FIX 5 (MAJOR): root-less legacy entries and forged root fields are
         # validated against the CONFIG-bound root — never skipped-open
@@ -4717,6 +4724,7 @@ with tempfile.TemporaryDirectory() as td:
               not imgs and parsed.get_content_type() == "multipart/related")
     finally:
         core_gmail._image_root = _orig_root6
+        os.close(_root_fd6)
 
 # FIX 9 (MINOR): sanitizer note clamped to tiny caps
 out_tiny = sanitize_mod.sanitize_html("<p>" + "x" * 500 + "</p>",
@@ -4726,6 +4734,16 @@ check("fix9: tiny max_output clamps total",
 out_zero = sanitize_mod.sanitize_html("<p>x</p>", max_output=0)
 check("fix9: zero cap -> empty output", out_zero.encode("utf-8") == b"",
       repr(out_zero))
+# round 7: the note is now fit-or-omit — never a byte-clamped, unbalanced
+# fragment cut mid-markup
+check("fix9: tiny note stays balanced",
+      out_tiny.count("<div") == out_tiny.count("</div>"), repr(out_tiny))
+out_tiny2 = sanitize_mod.sanitize_html("<p>" + "x" * 500 + "</p>",
+                                       max_output=20)
+check("fix9: unrepresentable note omitted, output balanced",
+      len(out_tiny2.encode("utf-8")) <= 20
+      and out_tiny2.count("<div") == out_tiny2.count("</div>"),
+      repr(out_tiny2))
 
 # FIX 11 (NIT): extract_images limit is global across fences
 _refs11 = md_mod.extract_images(
@@ -4734,6 +4752,76 @@ _refs11 = md_mod.extract_images(
     limit=32)
 check("fix11: extract_images limit holds across fences",
       len(_refs11) == 32, str(len(_refs11)))
+
+# ---------- round-7 verification fixes (root pinning) ----------
+print("[round7 fixes]")
+with tempfile.TemporaryDirectory() as td:
+    ws12 = (Path(td) / "ws").resolve()
+    ws12.mkdir()
+    orig_png = b"\x89PNG\r\n\x1a\n" + b"O" * 56   # 64 bytes
+    (ws12 / "a.png").write_bytes(orig_png)
+    evil = (Path(td) / "evil").resolve()
+    evil.mkdir()
+    evil_png = b"\x89PNG\r\n\x1a\n" + b"V" * 88   # 96 bytes
+    (evil / "a.png").write_bytes(evil_png)
+    fd12 = os.open(str(ws12), os.O_RDONLY | os.O_DIRECTORY)
+    entry12 = {"cid": "img1-a.png", "path": str(ws12 / "a.png"),
+               "mime": "image/png"}
+    _orig12 = core_gmail._image_root
+    core_gmail._image_root = lambda: (ws12, fd12)
+    try:
+        imgs, _, _ = _sent_images6([entry12])
+        check("fix12: baseline attaches through the pinned fd",
+              len(imgs) == 1
+              and imgs[0].get_payload(decode=True) == orig_png)
+        # swap the root directory for a symlink to attacker-controlled
+        # content: the walk is anchored to the PINNED inode, so the original
+        # file is still what gets served
+        ws12.rename(Path(td) / "ws_real")
+        os.symlink(evil, ws12)
+        imgs2, _, _ = _sent_images6([entry12])
+        check("fix12: root swap cannot redirect the walk",
+              len(imgs2) == 1
+              and imgs2[0].get_payload(decode=True) == orig_png,
+              "the swapped-in root content was served or the image vanished")
+    finally:
+        core_gmail._image_root = _orig12
+        os.close(fd12)
+
+    # the REAL _image_root pins on first use and survives the swap
+    ws12b = (Path(td) / "wsb").resolve()
+    ws12b.mkdir()
+    (ws12b / "b.png").write_bytes(orig_png)
+    _orig_acwd = core_gmail.AGENT_CWD
+    _orig_cache = core_gmail._image_root_cache
+    pinned_fd = None
+    try:
+        core_gmail.AGENT_CWD = str(ws12b)
+        core_gmail._image_root_cache = None
+        r1 = core_gmail._image_root()
+        pinned_fd = r1[1]
+        check("fix12: real root pins (path, fd) on first use",
+              r1[0] == ws12b and pinned_fd is not None)
+        ws12b.rename(Path(td) / "wsb_real")
+        os.symlink(evil, ws12b)
+        r2 = core_gmail._image_root()
+        check("fix12: pin survives a root swap (same path+fd)", r2 == r1)
+        wfd = core_gmail._walk_from_fd(pinned_fd, ("b.png",))
+        try:
+            data = os.read(wfd, 16)
+        finally:
+            os.close(wfd)
+        check("fix12: pinned fd still serves the original directory",
+              data[:8] == b"\x89PNG\r\n\x1a\n"
+              and data[8:16] == b"O" * 8, repr(data))
+    finally:
+        core_gmail.AGENT_CWD = _orig_acwd
+        core_gmail._image_root_cache = _orig_cache
+        if pinned_fd is not None:
+            try:
+                os.close(pinned_fd)
+            except OSError:
+                pass
 
 # FIX 3 (MINOR): CIDs with trailing newline/CR are rejected (fullmatch)
 with tempfile.TemporaryDirectory() as td:
@@ -4978,6 +5066,91 @@ if _panel_path.exists():
         finally:
             server.shutdown()
             server.server_close()
+
+    # round 7 — fix12 (panel): the preview root fd is PINNED; a directory
+    # swap after the first request cannot redirect the walk
+    with tempfile.TemporaryDirectory() as td:
+        proot = Path(td)
+        ws = proot / "ws"
+        ws.mkdir()
+        (ws / "page.html").write_text("<h1>good</h1>")
+        evilp = proot / "evil"
+        evilp.mkdir()
+        (evilp / "page.html").write_text("<h1>EVIL</h1>")
+        (proot / "config.json").write_text(json.dumps(
+            {"panel_password": "pw12", "preview_root": str(ws)}))
+        server = admin_panel.ThreadingHTTPServer(
+            ("127.0.0.1", 0), admin_panel.make_handler(proot, None))
+        port = server.server_address[1]
+        th = _th_p.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+
+            def req12(path, data=None, headers=None, method=None):
+                r = urllib.request.Request(base_url + path, data=data,
+                                           headers=headers or {}, method=method)
+                try:
+                    with urllib.request.urlopen(r, timeout=10) as resp:
+                        return resp.status, dict(resp.headers), resp.read()
+                except urllib.error.HTTPError as e:
+                    return e.code, dict(e.headers), e.read()
+
+            code, hdrs, body = req12(
+                "/api/login",
+                data=json.dumps({"password": "pw12"}).encode(),
+                headers={"Content-Type": "application/json"})
+            auth = {"Cookie": hdrs.get("Set-Cookie", "").split(";")[0]}
+            code, _, body = req12("/preview/page.html", headers=auth)
+            check("fix12: preview baseline serves the real file",
+                  code == 200 and b"<h1>good</h1>" in body, str(code))
+            ws.rename(proot / "ws_real")
+            os.symlink(evilp, ws)
+            code, _, body = req12("/preview/page.html", headers=auth)
+            check("fix12: preview root swap cannot redirect",
+                  code == 200 and b"<h1>good</h1>" in body
+                  and b"EVIL" not in body, str(code))
+            code, _, body = req12("/preview/", headers=auth)
+            check("fix12: listing also comes from the pinned root",
+                  code == 200 and b"page.html" in body, str(code))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    # round 7 — fix13 (MINOR): preview_base survives a symlink loop
+    with tempfile.TemporaryDirectory() as td:
+        proot = Path(td)
+        (proot / "config.json").write_text(json.dumps(
+            {"panel_password": "pw13",
+             "preview_root": str(proot / "loopA")}))
+        os.symlink("loopB", proot / "loopA")
+        os.symlink("loopA", proot / "loopB")
+        check("fix13: preview_base survives a symlink loop",
+              admin_panel.preview_base(proot) is None)
+
+    # round 7 — fix14 (MINOR): listings mark symlinks, never follow them
+    with tempfile.TemporaryDirectory() as td:
+        ws14 = Path(td) / "ws"
+        ws14.mkdir()
+        (ws14 / "real.txt").write_text("x" * 100)
+        os.symlink(ws14 / "real.txt", ws14 / "lnk.txt")
+        outside14 = Path(td) / "outside14.txt"
+        outside14.write_text("y" * 5000)
+        os.symlink(outside14, ws14 / "esc.txt")
+        fd14 = os.open(str(ws14), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            entries = admin_panel._preview_listing_entries(fd14)
+            kinds = {name: (kind, size) for name, kind, size in entries}
+            check("fix14: symlinks marked, target size not disclosed",
+                  kinds.get("lnk.txt") == ("link", 0)
+                  and kinds.get("esc.txt") == ("link", 0)
+                  and kinds.get("real.txt") == ("txt", 100), str(kinds))
+            listing = admin_panel._render_listing(".", entries)
+            check("fix14: listing shows link markers, no outside metadata",
+                  listing.count(">link<") == 2 and "5,000" not in listing,
+                  listing[:300])
+        finally:
+            os.close(fd14)
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

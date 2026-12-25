@@ -358,13 +358,18 @@ def sanitize_html(source, max_depth=MAX_DEPTH, max_output=MAX_OUTPUT):
     if rb.truncated:
         notes.append("output truncated")
     if notes:
-        # the note is clamped to whatever room is left under the requested
-        # cap (tiny max_output values leave none — then it is skipped rather
-        # than overshooting); byte-sliced + ignore-decode so the clamp can
-        # never split a multi-byte character
-        note = (f'<div style="color:#6c7086;font-size:12px;">'
-                f'({" — ".join(notes)})</div>').encode("utf-8")
+        # the note is appended only as a COMPLETE balanced fragment: full
+        # note if it fits the room left under the requested cap, else the
+        # minimal balanced note, else omitted — a byte-clamped note could
+        # cut mid-markup and leave an unbalanced <div> behind
         room = max_output - len(out.encode("utf-8"))
-        if room > 0:
-            out += note[:room].decode("utf-8", "ignore")
+        full = (f'<div style="color:#6c7086;font-size:12px;">'
+                f'({" — ".join(notes)})</div>').encode("utf-8")
+        if len(full) <= room:
+            out += full.decode("utf-8")
+        else:
+            minimal = ('<div style="color:#6c7086;font-size:12px;">'
+                       '(truncated)</div>').encode("utf-8")
+            if len(minimal) <= room:
+                out += minimal.decode("utf-8")
     return out
