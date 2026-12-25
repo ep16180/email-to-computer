@@ -4903,6 +4903,44 @@ with tempfile.TemporaryDirectory() as td:
 # Panel pin semantics live with the other admin_panel tests at the end of
 # the file (inside the panel-availability block).
 
+# ---------- round-9 verification fixes ----------
+print("[round9 fixes]")
+with tempfile.TemporaryDirectory() as td:
+    ws16 = (Path(td) / "ws16").resolve()
+    ws16.mkdir()
+    _orig_acwd16 = core_gmail.AGENT_CWD
+    _orig_cache16 = core_gmail._image_root_cache
+    _orig_fstat16 = os.fstat
+
+    def _fd_count16():
+        try:
+            return len(os.listdir("/dev/fd"))
+        except OSError:
+            return -1
+
+    def _boom_fstat(*a, **k):
+        raise OSError("injected fstat failure")
+
+    try:
+        core_gmail.AGENT_CWD = str(ws16)
+        core_gmail._image_root_cache = None
+        before = _fd_count16()
+        # fault injection: the pin's verification step cannot complete —
+        # init must fail closed AND close the walked fd on every attempt
+        os.fstat = _boom_fstat
+        results = [core_gmail.init_image_root(force=True)
+                   for _ in range(3)]
+        os.fstat = _orig_fstat16
+        after = _fd_count16()
+        check("fix16: verification failure fails closed",
+              all(r == (None, None) for r in results), str(results))
+        check("fix16: verification failure does not leak fds",
+              before == after or after == -1, f"{before} -> {after}")
+    finally:
+        os.fstat = _orig_fstat16
+        core_gmail.AGENT_CWD = _orig_acwd16
+        core_gmail._image_root_cache = _orig_cache16
+
 # FIX 3 (MINOR): CIDs with trailing newline/CR are rejected (fullmatch)
 with tempfile.TemporaryDirectory() as td:
     img = Path(td) / "c.png"
@@ -5261,6 +5299,40 @@ if _panel_path.exists():
                 os.close(p1[1])
             except OSError:
                 pass
+
+    # round 9 — fix16: panel pin verification failures fail closed with no
+    # fd leak (fault injection: lstat raises between walk and verification)
+    with tempfile.TemporaryDirectory() as td:
+        proot = Path(td)
+        ws = proot / "ws"
+        ws.mkdir()
+        (proot / "config.json").write_text(json.dumps(
+            {"panel_password": "pw16", "preview_root": str(ws)}))
+        _orig_lstat16 = os.lstat
+
+        def _boom_lstat(*a, **k):
+            raise OSError("injected lstat failure")
+
+        before = len(os.listdir("/dev/fd"))
+        os.lstat = _boom_lstat
+        try:
+            p = admin_panel.init_preview_root(proot, force=True)
+        finally:
+            os.lstat = _orig_lstat16
+        after = len(os.listdir("/dev/fd"))
+        check("fix16: panel verification failure fails closed, no fd leak",
+              p == (None, None) and (before == after or before < 0),
+              f"{p} fds {before} -> {after}")
+        admin_panel._preview_pins.pop(str(proot), None)
+
+    # round 9 — NIT: resolve_preview_path survives a symlink loop
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        os.symlink("b", base / "a")
+        os.symlink("a", base / "b")
+        t, err = admin_panel.resolve_preview_path(base, "a")
+        check("fix16: resolve_preview_path survives a symlink loop",
+              t is None and err == "invalid path", str(err))
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

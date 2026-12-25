@@ -952,10 +952,24 @@ def _pin_directory(resolved):
         fd = _walk_from_fd(slash_fd, parts[1:])
     finally:
         os.close(slash_fd)
-    st_fd = os.fstat(fd)
-    st_path = os.lstat(str(resolved))
-    if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
-        os.close(fd)
+    try:
+        st_fd = os.fstat(fd)
+        st_path = os.lstat(str(resolved))
+        identity_ok = ((st_fd.st_dev, st_fd.st_ino)
+                       == (st_path.st_dev, st_path.st_ino))
+    except BaseException:
+        # the path vanished (or stat failed) between walk and verification:
+        # the fd must be closed on EVERY failure path, never leaked
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    if not identity_ok:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         raise OSError("root identity changed during pin")
     return fd
 
@@ -1021,7 +1035,8 @@ def resolve_preview_path(base, rel):
         return None, "invalid path"
     try:
         candidate = (base / rel).resolve()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
+        # RuntimeError: Path.resolve() raises it on symlink loops
         return None, "invalid path"
     if candidate != base and not candidate.is_relative_to(base):
         return None, "path escapes the preview root"
