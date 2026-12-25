@@ -143,6 +143,17 @@ def main():
             f"expected one of {sorted(BACKENDS)}"
         )
     thread_sessions = sessions.load_sessions()
+    # PIN the workspace root fd at startup — the trusted moment. Image
+    # containment/walks anchor to this inode for the process lifetime, so a
+    # later directory swap cannot redirect them; a missing root fails closed
+    # (image attachments disabled until the next restart).
+    root_path, root_fd = gmail.init_image_root()
+    if root_fd is None:
+        log.warning("workspace root unavailable (%s): inline image "
+                    "attachments are disabled until the next restart",
+                    config.AGENT_CWD)
+    else:
+        log.info("workspace root pinned: %s", root_path)
     svc = gmail.make_service()
     labels = gmail.ensure_labels(svc)
     log.info("email agent started: agent=%s version=v%s from=%s allowlist=%s cwd=%s poll=%ss",

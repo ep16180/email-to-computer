@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import stat
+import threading
 from pathlib import Path
 
 from email.encoders import encode_base64
@@ -117,34 +118,80 @@ _INLINE_IMAGE_SUBTYPES = ("png", "jpeg", "gif", "webp")
 _INLINE_READ_CHUNK = 64 * 1024
 
 
-_image_root_cache = None  # pinned (path, fd) — see _image_root()
+_image_root_lock = threading.Lock()
+_image_root_cache = None  # None = never initialized; else (path, fd) or (None, None)
+
+
+def _pin_directory(resolved):
+    """Pin an already-resolved absolute path as a directory fd.
+
+    Component-safe walk from "/" with O_NOFOLLOW over every component of the
+    resolved path (any component swapped to a symlink after resolution fails
+    the pin instead of being followed), then an inode verification that the
+    fd IS the path (fstat vs lstat) — a swap racing the pin fails closed
+    instead of pinning the replacement. Raises OSError/ValueError/
+    RuntimeError on any failure; returns the pinned fd on success.
+    """
+    parts = resolved.parts
+    if len(parts) < 2:
+        raise ValueError("cannot pin a degenerate path")
+    slash_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fd = _walk_from_fd(slash_fd, parts[1:])
+    finally:
+        os.close(slash_fd)
+    st_fd = os.fstat(fd)
+    st_path = os.lstat(str(resolved))
+    if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+        os.close(fd)
+        raise OSError("root identity changed during pin")
+    return fd
+
+
+def init_image_root(force=False):
+    """(Re-)pin the workspace root — the ONLY place a pin is established.
+
+    The daemon calls this at startup (loop.py main): the trusted moment. A
+    root swapped BEFORE startup would already mean a compromised machine, so
+    pinning at startup closes the window a lazy first-use pin left open.
+    Idempotent under a lock for SUCCESSFUL pins (concurrent callers share
+    one pin; no duplicate fds). Pinning is component-safe + inode-verified
+    (see _pin_directory).
+
+    FAIL CLOSED: a missing/unopenable root caches (None, None) and image
+    attachments stay disabled — there are no silent per-send retries; the
+    next EXPLICIT init call retries (and force=True always re-pins).
+    """
+    global _image_root_cache
+    with _image_root_lock:
+        if (_image_root_cache is not None and _image_root_cache[1] is not None
+                and not force):
+            return _image_root_cache  # a successful pin exists: idempotent
+        if force and _image_root_cache and _image_root_cache[1] is not None:
+            # force re-pin: drop the old pin (callers must not be mid-walk
+            # on a force init — it exists for startup/recovery/tests)
+            try:
+                os.close(_image_root_cache[1])
+            except OSError:
+                pass
+            _image_root_cache = None
+        try:
+            resolved = Path(AGENT_CWD).resolve()
+            fd = _pin_directory(resolved)
+        except (OSError, RuntimeError, ValueError) as exc:
+            log.warning("workspace root pin failed (%s); inline image "
+                        "attachments are disabled until re-init", exc)
+            _image_root_cache = (None, None)
+            return _image_root_cache
+        _image_root_cache = (resolved, fd)
+        return _image_root_cache
 
 
 def _image_root():
-    """(path, fd) for the trusted workspace root.
-
-    Bound to the daemon's own config — NEVER to the pending entry (a stored
-    dict is mutable/tamperable, and entries from before this check existed
-    carry no root at all). The directory fd is opened ONCE and held for the
-    process lifetime: a later rename/symlink swap of the configured path
-    cannot redirect any walk, because every open is anchored to the pinned
-    inode (dir_fd), not to the mutable path. The path recorded at pin time
-    is the containment reference for entry paths (dispatch stores resolved
-    paths). Returns (None, None) when the root directory is unavailable —
-    images are then skipped, replies still send.
-    """
-    global _image_root_cache
-    if _image_root_cache is None:
-        try:
-            path = Path(AGENT_CWD)
-            resolved = path.resolve()
-            # symlinks ARE followed at pin time: the process-start state is
-            # trusted, and the fd pins whatever it resolves to
-            fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
-        except (OSError, RuntimeError, ValueError):
-            return (None, None)  # not cached: a later call may retry
-        _image_root_cache = (resolved, fd)
-    return _image_root_cache
+    """The pinned (path, fd) for the trusted workspace root — see
+    init_image_root(). (None, None) when no successful pin exists (never
+    initialized or pin failed): images are skipped, replies still send."""
+    return _image_root_cache if _image_root_cache is not None else (None, None)
 
 
 def _walk_from_fd(root_fd, parts):

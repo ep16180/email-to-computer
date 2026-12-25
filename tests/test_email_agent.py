@@ -4788,7 +4788,7 @@ with tempfile.TemporaryDirectory() as td:
         core_gmail._image_root = _orig12
         os.close(fd12)
 
-    # the REAL _image_root pins on first use and survives the swap
+    # the REAL init_image_root pins at startup and survives the swap
     ws12b = (Path(td) / "wsb").resolve()
     ws12b.mkdir()
     (ws12b / "b.png").write_bytes(orig_png)
@@ -4798,9 +4798,9 @@ with tempfile.TemporaryDirectory() as td:
     try:
         core_gmail.AGENT_CWD = str(ws12b)
         core_gmail._image_root_cache = None
-        r1 = core_gmail._image_root()
+        r1 = core_gmail.init_image_root()
         pinned_fd = r1[1]
-        check("fix12: real root pins (path, fd) on first use",
+        check("fix12: init pins (path, fd) at startup",
               r1[0] == ws12b and pinned_fd is not None)
         ws12b.rename(Path(td) / "wsb_real")
         os.symlink(evil, ws12b)
@@ -4822,6 +4822,86 @@ with tempfile.TemporaryDirectory() as td:
                 os.close(pinned_fd)
             except OSError:
                 pass
+
+# ---------- round-8 verification fixes (startup pinning) ----------
+print("[round8 fixes]")
+import threading as _th8
+with tempfile.TemporaryDirectory() as td:
+    ws8 = (Path(td) / "ws8").resolve()
+    ws8.mkdir()
+    (ws8 / "d.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"O" * 56)
+    _orig_acwd8 = core_gmail.AGENT_CWD
+    _orig_cache8 = core_gmail._image_root_cache
+    live_fd = None
+    try:
+        # FAIL CLOSED: missing root caches (None, None); _image_root never
+        # silently retries — only an explicit init does
+        core_gmail.AGENT_CWD = str(Path(td) / "definitely-missing")
+        core_gmail._image_root_cache = None
+        r = core_gmail.init_image_root()
+        check("fix15: missing root fails closed", r == (None, None), str(r))
+        check("fix15: _image_root stays fail-closed without re-init",
+              core_gmail._image_root() == (None, None))
+        # explicit re-init pins once the root exists
+        core_gmail.AGENT_CWD = str(ws8)
+        r = core_gmail.init_image_root()
+        check("fix15: explicit re-init pins after the root appears",
+              r[0] == ws8 and r[1] is not None, str(r))
+        live_fd = r[1]
+        # idempotent: repeated init returns the SAME pin (no fd churn)
+        r2 = core_gmail.init_image_root()
+        check("fix15: init is idempotent", r2 == r and r2[1] == live_fd)
+        # concurrent first use: one shared pin, no duplicate fds, no errors
+        core_gmail._image_root_cache = None
+        results, errs = [], []
+
+        def _init_worker():
+            try:
+                results.append(core_gmail.init_image_root())
+            except Exception as exc:  # noqa: BLE001 - recorded, not raised
+                errs.append(repr(exc))
+
+        threads = [_th8.Thread(target=_init_worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        check("fix15: concurrent init shares one pin",
+              not errs and len(results) == 8
+              and all(x == results[0] for x in results)
+              and results[0][1] is not None, str(errs))
+        live_fd = results[0][1]
+        # force re-init: drops the old pin, establishes a working one (the
+        # fd NUMBER may legitimately be reused by the OS after the close —
+        # freshness is proven by the pin working, not by number inequality)
+        rf = core_gmail.init_image_root(force=True)
+        wfd15 = core_gmail._walk_from_fd(rf[1], ("d.png",))
+        try:
+            ok15 = os.read(wfd15, 8) == b"\x89PNG\r\n\x1a\n"
+        finally:
+            os.close(wfd15)
+        check("fix15: force re-pin establishes a working pin",
+              rf[0] == ws8 and rf[1] is not None and ok15, str(rf))
+        live_fd = rf[1]
+        # symlinked AGENT_CWD resolves to the real directory at pin time
+        link8 = Path(td) / "link8"
+        os.symlink(ws8, link8)
+        core_gmail.AGENT_CWD = str(link8)
+        rl = core_gmail.init_image_root(force=True)
+        check("fix15: symlinked root resolves to the real directory",
+              rl[0] == ws8 and rl[1] is not None, str(rl))
+        live_fd = rl[1]
+    finally:
+        core_gmail.AGENT_CWD = _orig_acwd8
+        core_gmail._image_root_cache = _orig_cache8
+        if live_fd is not None:
+            try:
+                os.close(live_fd)
+            except OSError:
+                pass
+
+# Panel pin semantics live with the other admin_panel tests at the end of
+# the file (inside the panel-availability block).
 
 # FIX 3 (MINOR): CIDs with trailing newline/CR are rejected (fullmatch)
 with tempfile.TemporaryDirectory() as td:
@@ -5151,6 +5231,36 @@ if _panel_path.exists():
                   listing[:300])
         finally:
             os.close(fd14)
+
+    # round 8 — panel pin semantics: startup pin, idempotence, fail closed
+    with tempfile.TemporaryDirectory() as td:
+        proot = Path(td)
+        ws = proot / "ws"
+        ws.mkdir()
+        (proot / "config.json").write_text(json.dumps(
+            {"panel_password": "pw15", "preview_root": str(ws)}))
+        p1 = admin_panel.init_preview_root(proot)
+        check("fix15: panel pins the preview root on init",
+              p1[0] is not None and p1[1] is not None, str(p1))
+        p2 = admin_panel.init_preview_root(proot)
+        check("fix15: panel init is idempotent (same pin)", p2 == p1)
+        pair = admin_panel.preview_base_pair(proot)
+        check("fix15: preview_base_pair returns the pin", pair == p1)
+        # fail closed: missing root caches (None, None)
+        (proot / "config.json").write_text(json.dumps(
+            {"panel_password": "pw15",
+             "preview_root": str(proot / "nope")}))
+        admin_panel._preview_pins.pop(str(proot), None)
+        p3 = admin_panel.init_preview_root(proot)
+        check("fix15: panel missing root fails closed", p3 == (None, None),
+              str(p3))
+        check("fix15: pair stays fail-closed without re-init",
+              admin_panel.preview_base_pair(proot) == (None, None))
+        if p1[1] is not None:
+            try:
+                os.close(p1[1])
+            except OSError:
+                pass
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

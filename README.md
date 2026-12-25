@@ -468,6 +468,13 @@ On Linux headless servers, user services survive logout if lingering is enabled:
 
   The daemon itself is tiny — for the last two options, install it where you want the agent
   to run, not where you keep your data.
+- **Trusted roots are pinned at startup.** The workspace root (inline-image
+  containment) and the panel's preview root are established as *directory fds* at
+  process start — component-safe walk + inode verification — and every later open is
+  anchored to that pinned inode (`dir_fd` + `O_NOFOLLOW` per path component). A directory
+  swapped/renamed/replaced after startup cannot redirect image reads or preview serving;
+  a missing or unpinnable root fails closed (images skipped, `/preview` disabled) until an
+  explicit re-init or restart.
 - **Agent-authored HTML is untrusted — everything passes the sanitizer.** The agent's reply
   is shaped by the prompt, the files it reads, and anything it fetched; a prompt-injected
   reply could carry phishing markup. Nothing agent-authored reaches an email without a

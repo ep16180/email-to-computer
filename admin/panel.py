@@ -934,31 +934,83 @@ def preview_base(root):
     return path if path.is_dir() else None
 
 
-_preview_pins = {}  # project root str -> (base_path, base_fd), pinned once
+_preview_pins = {}       # project root str -> (base_path, base_fd)
+_preview_pins_lock = threading.Lock()
+
+
+def _pin_directory(resolved):
+    """Pin an already-resolved absolute path as a directory fd: component-
+    safe walk from "/" with O_NOFOLLOW over every component of the resolved
+    path (a component swapped to a symlink after resolution fails the pin),
+    then an inode verification (fstat vs lstat) that the fd IS the path.
+    Raises OSError/ValueError/RuntimeError on failure; returns the fd."""
+    parts = resolved.parts
+    if len(parts) < 2:
+        raise ValueError("cannot pin a degenerate path")
+    slash_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fd = _walk_from_fd(slash_fd, parts[1:])
+    finally:
+        os.close(slash_fd)
+    st_fd = os.fstat(fd)
+    st_path = os.lstat(str(resolved))
+    if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+        os.close(fd)
+        raise OSError("root identity changed during pin")
+    return fd
+
+
+def init_preview_root(root, force=False):
+    """(Re-)pin the preview root for `root` — the ONLY place a pin is
+    established. main() calls this at startup (the trusted moment);
+    preview_base_pair() falls back to it for library/test callers.
+
+    Idempotent under a lock for SUCCESSFUL pins (concurrent callers share
+    one pin; no duplicate fds). FAIL CLOSED: a missing/unopenable root
+    caches (None, None) and /preview stays disabled — the next EXPLICIT
+    init call retries (force=True always re-pins).
+    NOTE: pins are per-process — after changing preview_root in
+    config.json, RESTART the panel to re-pin (the pin anchors the inode the
+    startup state had, by design)."""
+    key = str(root)
+    with _preview_pins_lock:
+        cached = _preview_pins.get(key)
+        if cached is not None and cached[1] is not None and not force:
+            return cached  # a successful pin exists: idempotent
+        if force and cached and cached[1] is not None:
+            try:
+                os.close(cached[1])
+            except OSError:
+                pass
+            _preview_pins.pop(key, None)
+        path = preview_base(root)
+        if path is None:
+            _preview_pins[key] = (None, None)
+            return (None, None)
+        try:
+            fd = _pin_directory(path)
+        except (OSError, RuntimeError, ValueError) as exc:
+            log.warning("preview root pin failed (%s); /preview is disabled "
+                        "until re-init", exc)
+            _preview_pins[key] = (None, None)
+            return (None, None)
+        cached = (path, fd)
+        _preview_pins[key] = cached
+        return cached
 
 
 def preview_base_pair(root):
     """(base_path, pinned_fd) for the preview root, or (None, None).
 
-    The directory fd is opened ONCE per project root and held for the
+    The directory fd is pinned ONCE per project root and held for the
     process lifetime: a later rename/symlink swap of the configured path
     cannot redirect the preview walk, because every open is anchored to the
     pinned inode (dir_fd), not to the mutable path. Restarting the panel
     re-pins."""
-    key = str(root)
-    cached = _preview_pins.get(key)
+    cached = _preview_pins.get(str(root))
     if cached is not None:
         return cached
-    path = preview_base(root)
-    if path is None:
-        return (None, None)
-    try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
-    except (OSError, RuntimeError, ValueError):
-        return (None, None)
-    cached = (path, fd)
-    _preview_pins[key] = cached
-    return cached
+    return init_preview_root(root)
 
 
 def resolve_preview_path(base, rel):
@@ -1445,9 +1497,15 @@ def main():
                      "refuses to run without a password (set it, then retry)")
     log.info("panel started: root=%s bind=%s:%d tailscale=%s",
              root, bind_host, args.port, args.tailscale)
-    pbase = preview_base(root)
-    log.info("project preview: %s",
-              pbase or "(disabled — preview root missing)")
+    # PIN the preview root fd at startup — the trusted moment. The walk
+    # anchors to this inode for the process lifetime, so a later directory
+    # swap cannot redirect /preview; a missing root fails closed. Restarting
+    # the panel re-pins (after a preview_root config change, restart).
+    pbase, pfd = init_preview_root(root)
+    if pfd is None:
+        log.info("project preview: (disabled — preview root missing/unpinnable)")
+    else:
+        log.info("project preview: %s (root fd pinned at startup)", pbase)
     handler = make_handler(root, args.log)
     server = ThreadingHTTPServer((bind_host, args.port), handler)
     print(f"admin panel: http://{bind_host}:{args.port}  (root={root})",
