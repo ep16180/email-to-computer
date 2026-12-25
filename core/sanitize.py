@@ -227,6 +227,11 @@ def _attr_html(tag, attrs):
 MAX_DEPTH = 60
 MAX_OUTPUT = 256 * 1024
 MAX_INPUT = 512 * 1024
+# output budget reservations: NOTE_RESERVE keeps room for the truncation
+# note, and _CLOSE_RESERVE bytes per open tag keep room for every closing
+# tag — so capped output is still byte-bounded, note-bearing, and balanced
+NOTE_RESERVE = 1024
+_CLOSE_RESERVE = 16
 
 
 class _Rebuilder(HTMLParser):
@@ -235,17 +240,21 @@ class _Rebuilder(HTMLParser):
         self.max_depth = max_depth
         self.max_output = max_output
         self.parts = []
-        self.size = 0
+        self.size = 0       # emitted output BYTES
         self.stack = []
         self.dropping = 0   # > 0 inside a _DROP_CONTENT subtree
         self.truncated = False
 
+    def _budget(self):
+        return self.max_output - NOTE_RESERVE - len(self.stack) * _CLOSE_RESERVE
+
     def _emit(self, text):
-        if self.size + len(text) > self.max_output:
+        blen = len(text.encode("utf-8"))
+        if self.size + blen > self._budget():
             self.truncated = True
             return False
         self.parts.append(text)
-        self.size += len(text)
+        self.size += blen
         return True
 
     def handle_starttag(self, tag, attrs):
@@ -262,13 +271,17 @@ class _Rebuilder(HTMLParser):
         if tag in _VOID_TAGS:
             self._emit(rendered)
             return
-        if self._emit(rendered):
-            self.stack.append(tag)
+        # push first: the budget then includes this tag's closing reservation;
+        # a failed emit pops it back so no unclosed tag is ever tracked
+        self.stack.append(tag)
+        if not self._emit(rendered):
+            self.stack.pop()
 
     def handle_startendtag(self, tag, attrs):
         if self.dropping or tag in _DROP_CONTENT or tag not in _ALLOWED_TAGS:
             return
         tail = "" if tag in _VOID_TAGS else f"</{tag}>"
+        # self-contained fragment (its close is inside it): no stack change
         self._emit(f"<{tag}{_attr_html(tag, attrs)}>{tail}")
 
     def handle_endtag(self, tag):
@@ -281,6 +294,8 @@ class _Rebuilder(HTMLParser):
             return
         while self.stack:
             opened = self.stack.pop()
+            # popping first frees this tag's closing reservation, so the
+            # closing tag always fits (<= 16 bytes by construction)
             self._emit(f"</{opened}>")
             if opened == tag:
                 break
@@ -303,19 +318,30 @@ class _Rebuilder(HTMLParser):
     def handle_pi(self, data):
         pass
 
+    def close_all(self):
+        """Balance the output: close every tag left open (each closing tag
+        fits inside the reservation its open tag made)."""
+        while self.stack:
+            opened = self.stack.pop()
+            self._emit(f"</{opened}>")
+
 
 def sanitize_html(source, max_depth=MAX_DEPTH, max_output=MAX_OUTPUT):
     """Sanitize an agent-authored HTML fragment; returns safe HTML text.
 
-    Input is capped at MAX_INPUT bytes, output at max_output (a small note
-    is appended when either cap bites). Never raises: malformed markup
-    degrades to escaped text or is dropped, and the output is always
-    tag-balanced.
+    Input is capped at MAX_INPUT BYTES, output at max_output BYTES (a small
+    note is appended when either cap bites; NOTE_RESERVE keeps room for it
+    and for every closing tag, so capped output stays balanced). Never
+    raises: malformed markup degrades to escaped text or is dropped.
     """
     text = str(source or "")
-    capped = len(text) > MAX_INPUT
-    if capped:
-        text = text[:MAX_INPUT]
+    capped = False
+    if len(text) > MAX_INPUT // 4:  # chars <= bytes: cheap gate before encoding
+        encoded = text.encode("utf-8")
+        if len(encoded) > MAX_INPUT:
+            # cut on a byte boundary and drop a partial trailing sequence
+            text = encoded[:MAX_INPUT].decode("utf-8", "ignore")
+            capped = True
     rb = _Rebuilder(max_depth=max_depth, max_output=max_output)
     try:
         rb.feed(text)
@@ -324,12 +350,8 @@ def sanitize_html(source, max_depth=MAX_DEPTH, max_output=MAX_OUTPUT):
         # HTMLParser is deliberately lenient; if it ever chokes, keep the
         # fragments already rebuilt and drop the rest
         pass
+    rb.close_all()
     out = "".join(rb.parts)
-    while rb.stack:  # balance: close every tag left open
-        closing = f"</{rb.stack.pop()}>"
-        if rb.size + len(closing) <= rb.max_output:
-            out += closing
-            rb.size += len(closing)
     notes = []
     if capped:
         notes.append("input truncated")

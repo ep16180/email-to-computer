@@ -172,22 +172,28 @@ def render_markdown(text, image_infos=None, image_notes=None):
                            f'font-size:12px;">… more images omitted</div>')
                 break
             cid = (image_infos or {}).get(ref)
-            base = _e(ref.rsplit("/", 1)[-1] or ref)
+            # the ref is agent-controlled: the caption is TEXT context
+            # (quote=False escaping suffices) while the alt attribute needs
+            # quote=True or a filename containing " could break out of the
+            # attribute and inject event handlers
+            raw_base = ref.rsplit("/", 1)[-1] or ref
+            base_text = _e(raw_base)
+            base_attr = _html.escape(raw_base, quote=True)
             if cid:
                 cid = _CID_SAFE_RE.sub("_", str(cid))[:80]
                 out.append(
                     '<div style="margin:8px 0;">'
-                    f'<img src="cid:{cid}" alt="{base}" '
+                    f'<img src="cid:{cid}" alt="{base_attr}" '
                     f'style="max-width:100%;height:auto;border:1px solid '
                     f'{BORDER};border-radius:6px;">'
                     f'<div style="color:{MUTED};font-size:11px;'
-                    f'margin-top:2px;">{base}</div>'
+                    f'margin-top:2px;">{base_text}</div>'
                     '</div>')
             else:
                 reason = (image_notes or {}).get(ref) or "not attached"
                 out.append(f'<div style="margin:6px 0;color:{MUTED};'
-                           f'font-size:12px;">[image not attached: {base} — '
-                           f'{_e(reason)}]</div>')
+                           f'font-size:12px;">[image not attached: '
+                           f'{base_text} — {_e(reason)}]</div>')
 
     def render_special_fence(info, fence_lines):
         if info == "email-html":

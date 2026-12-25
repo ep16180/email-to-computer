@@ -1,7 +1,9 @@
 """Gmail API layer: service construction, labels, fetch, in-thread reply, marking."""
 import base64
 import logging
+import os
 import re
+import stat
 from pathlib import Path
 
 from email.encoders import encode_base64
@@ -9,6 +11,8 @@ from email.message import EmailMessage
 from email.mime.base import MIMEBase
 from email.utils import formatdate, make_msgid
 from googleapiclient.discovery import build
+
+from .sanitize import magic_image_mime
 
 from .auth import get_credentials
 from .config import (ALLOWED_SENDERS, FAILED_LABEL, FROM_ADDRESS,
@@ -105,8 +109,73 @@ def send_notice(svc, to_addr, subject, body):
     return svc.users().messages().send(userId="me", body={"raw": raw}).execute()
 
 
-_CID_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+# fullmatch (not ^...$ with match): Python's $ also matches before a trailing
+# newline, which would let a CID ending in \n through into a MIME header
+_CID_SAFE_RE = re.compile(r"[A-Za-z0-9._-]{1,80}")
 _INLINE_IMAGE_MAX = 15 * 1024 * 1024  # per-image hard cap at send time
+_INLINE_IMAGE_SUBTYPES = ("png", "jpeg", "gif", "webp")
+_INLINE_READ_CHUNK = 64 * 1024
+
+
+def _read_inline_image(img):
+    """Read one inline image at SEND time, re-checking every gate.
+
+    dispatch validated the file when the reply was built, but the pending
+    store can retry a send much later — in between, the file (or a symlink
+    swapped in its place) can change. So the send-time read repeats the
+    gates: containment against the recorded workspace root, an O_NOFOLLOW
+    open of the RESOLVED path (a final-component symlink swap after
+    resolution then fails instead of following), a regular-file + size check
+    BEFORE any bulk read, a chunked read with a hard cap, and a magic-byte
+    recheck that the bytes really are the claimed image type. Returns the
+    bytes, or None when the image must be skipped.
+    """
+    path = str(img.get("path") or "")
+    mime = str(img.get("mime") or "")
+    root = str(img.get("root") or "")
+    maintype, _, subtype = mime.partition("/")
+    if maintype != "image" or subtype not in _INLINE_IMAGE_SUBTYPES:
+        log.warning("inline image %s: unsupported mime %r; skipping", path, mime)
+        return None
+    try:
+        resolved = Path(path).resolve()
+        if root:
+            if not resolved.is_relative_to(Path(root).resolve()):
+                log.warning("inline image %s: outside the workspace root; "
+                            "skipping", path)
+                return None
+        fd = os.open(str(resolved), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        log.warning("inline image %s: cannot open (%s); skipping", path, exc)
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            log.warning("inline image %s: not a regular file; skipping", path)
+            return None
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _INLINE_READ_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _INLINE_IMAGE_MAX:
+                log.warning("inline image %s: oversized (> %d bytes); skipping",
+                            path, _INLINE_IMAGE_MAX)
+                return None
+            chunks.append(chunk)
+        data = b"".join(chunks)
+    except OSError as exc:
+        log.warning("inline image %s: read failed (%s); skipping", path, exc)
+        return None
+    finally:
+        os.close(fd)
+    if magic_image_mime(data[:16]) != mime:
+        log.warning("inline image %s: content is not a valid %s image; skipping",
+                    path, subtype)
+        return None
+    return data
 
 
 def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references,
@@ -114,12 +183,13 @@ def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references,
     """Send an in-thread reply. With `html`, sends multipart/alternative
     (plain first, HTML second) so TUI-styled mail degrades gracefully.
 
-    With `inline_images` — [{"cid", "path", "mime"}, ...] as produced by
-    dispatch's image validation — the message becomes multipart/related:
-    the alternative part plus one inline image part per entry, each with
-    Content-ID: <cid> so the HTML can reference it as cid:<cid>. Unreadable
-    or malformed entries are skipped with a warning: a missing image must
-    never lose the reply.
+    With `inline_images` — [{"cid", "path", "mime", "root"?}, ...] as
+    produced by dispatch's image validation — the message becomes
+    multipart/related: the alternative part plus one inline image part per
+    entry, each with Content-ID: <cid> so the HTML can reference it as
+    cid:<cid>. Every image is re-validated at send time (see
+    _read_inline_image); entries that fail any gate are skipped with a
+    warning: a bad or missing image must never lose the reply.
     """
     # folded headers from the original message may contain newlines, which
     # the email module rejects when re-setting them
@@ -139,7 +209,7 @@ def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references,
         reply["References"] = refs
     images = [img for img in (inline_images or [])
               if isinstance(img, dict)
-              and _CID_SAFE_RE.match(str(img.get("cid") or ""))
+              and _CID_SAFE_RE.fullmatch(str(img.get("cid") or ""))
               and img.get("path") and img.get("mime")]
     if images:
         # Inline images need a multipart/related envelope. Two EmailMessage
@@ -155,18 +225,12 @@ def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references,
             inner.add_alternative(html, subtype="html")
         reply.attach(inner)
         for img in images:
+            data = _read_inline_image(img)
+            if data is None:
+                continue
             cid = str(img["cid"])
-            try:
-                data = Path(img["path"]).read_bytes()
-            except OSError:
-                log.warning("inline image %s unreadable; skipping", img["path"])
-                continue
-            if len(data) > _INLINE_IMAGE_MAX:
-                log.warning("inline image %s oversized (%d bytes); skipping",
-                            img["path"], len(data))
-                continue
             maintype, _, subtype = str(img["mime"]).partition("/")
-            part = MIMEBase(maintype or "image", subtype or "png")
+            part = MIMEBase(maintype, subtype)
             part.set_payload(data)
             encode_base64(part)
             part.add_header("Content-Disposition", f'inline; filename="{cid}"')

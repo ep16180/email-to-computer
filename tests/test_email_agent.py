@@ -4531,6 +4531,126 @@ with tempfile.TemporaryDirectory() as td:
           and len(notes3) == 12 - sanitize_mod.IMAGES_MAX_COUNT,
           f"{len(infos3)} infos, {len(notes3)} notes")
 
+# ---------- round-5 verification fixes ----------
+print("[round5 fixes]")
+# FIX 1 (CRITICAL): a filename with a quote cannot break out of the alt
+# attribute — attribute context must use quote=True escaping
+with tempfile.TemporaryDirectory() as td:
+    ws = Path(td) / "ws"
+    ws.mkdir()
+    evil_name = 'x" onerror="alert(1).png'
+    (ws / evil_name).write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    infos, notes = dispatch._collect_inline_images([evil_name], workspace=ws)
+    check("fix1: quote filename collects with sanitized CID",
+          len(infos) == 1 and '"' not in infos[0]["cid"], str(infos))
+    html_evil = md_mod.render_markdown(
+        "```email-image\n" + evil_name + "\n```",
+        image_infos={infos[0]["ref"]: infos[0]["cid"]} if infos else {},
+        image_notes=notes)
+
+    from html.parser import HTMLParser
+
+    class _AllAttrs(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.tags = []
+
+        def handle_starttag(self, tag, attrs):
+            self.tags.append((tag, [a[0] for a in attrs]))
+
+    aa = _AllAttrs()
+    aa.feed(html_evil)
+    img_tags = [(t, names) for t, names in aa.tags if t == "img"]
+    check("fix1: img attrs are exactly src/alt/style",
+          len(img_tags) == 1 and set(img_tags[0][1]) == {"src", "alt", "style"},
+          str(aa.tags))
+    check("fix1: no event-handler attribute injected anywhere",
+          not any(n.startswith("on") for _, names in aa.tags for n in names),
+          str(aa.tags))
+    # the caption is a TEXT node — raw quotes there are safe; the alt
+    # ATTRIBUTE must carry the quote-escaped form
+    check("fix1: alt value quote-escaped",
+          'alt="x&quot; onerror=&quot;alert(1).png"' in html_evil,
+          html_evil[:300])
+
+# FIX 2 (MAJOR): send-time revalidation — the pending-retry window must not
+# trust the path validated minutes ago
+with tempfile.TemporaryDirectory() as td:
+    ws = Path(td) / "ws"
+    ws.mkdir()
+    img = ws / "chart.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    infos, _ = dispatch._collect_inline_images(["chart.png"], workspace=ws)
+    entry = {"cid": infos[0]["cid"], "path": infos[0]["path"],
+             "mime": "image/png", "root": infos[0]["root"]}
+    outside = Path(td) / "outside.png"
+    outside.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+
+    def _sent_images(inline):
+        svc = FakeSvc()
+        core_gmail.send_reply(svc, "a@b.c", "s", "b", "t", None, None,
+                              html="x", inline_images=inline)
+        rawb = base64.urlsafe_b64decode(svc.u.msgs.sent[0]["raw"])
+        return [p for p in message_from_bytes(rawb).walk()
+                if p.get_content_type() == "image/png"], rawb
+
+    # a) content swapped for non-image bytes after validation
+    img.write_bytes(b"<?php system($_GET); ?>" + b"\x00" * 64)
+    imgs, _ = _sent_images([entry])
+    check("fix2: swapped content rejected at send", not imgs)
+    # b) file replaced by a symlink pointing outside the workspace
+    img.unlink()
+    os.symlink(outside, img)
+    imgs, _ = _sent_images([entry])
+    check("fix2: symlink-out swap rejected at send (containment)", not imgs)
+    img.unlink()
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    # c) entry path swapped for an outside file (tampered pending entry)
+    imgs, _ = _sent_images([{**entry, "path": str(outside)}])
+    check("fix2: outside-root path rejected at send", not imgs)
+    # d) per-image cap enforced at send (monkeypatched)
+    orig_cap = core_gmail._INLINE_IMAGE_MAX
+    try:
+        core_gmail._INLINE_IMAGE_MAX = 32
+        imgs, _ = _sent_images([entry])
+        check("fix2: oversized content rejected at send", not imgs)
+    finally:
+        core_gmail._INLINE_IMAGE_MAX = orig_cap
+    # e) control: the untouched valid image still attaches
+    imgs, _ = _sent_images([entry])
+    check("fix2: valid image still attaches at send", len(imgs) == 1)
+
+# FIX 3 (MINOR): CIDs with trailing newline/CR are rejected (fullmatch)
+with tempfile.TemporaryDirectory() as td:
+    img = Path(td) / "c.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    for i, bad_cid in enumerate(("img1-c.png\n", "img1-c.png\r",
+                                 "img1-c.png\r\nX-Evil: 1")):
+        svc = FakeSvc()
+        core_gmail.send_reply(svc, "a@b.c", "s", "b", "t", None, None, html="x",
+                              inline_images=[{"cid": bad_cid, "path": str(img),
+                                              "mime": "image/png"}])
+        rawb = base64.urlsafe_b64decode(svc.u.msgs.sent[0]["raw"])
+        parsed = message_from_bytes(rawb)
+        check(f"fix3: cid #{i} with newline/CR rejected",
+              b"X-Evil" not in rawb
+              and not [p for p in parsed.walk()
+                       if p.get_content_type() == "image/png"])
+
+# FIX 4 (MINOR): byte-based caps, note reservation, balanced output
+out_b = sanitize_mod.sanitize_html("<div>" + "é" * 40000 + "</div>",
+                                   max_output=4096)
+check("fix4: output cap is byte-based",
+      len(out_b.encode("utf-8")) <= 4096, str(len(out_b.encode("utf-8"))))
+check("fix4: note present under cap", "truncated" in out_b)
+out_bal = sanitize_mod.sanitize_html("<div>x</div>" * 2000, max_output=2048)
+check("fix4: output stays balanced under cap pressure",
+      out_bal.count("<div") == out_bal.count("</div>"),
+      f"{out_bal.count('<div')} vs {out_bal.count('</div>')}")
+check("fix4: capped output still bounded",
+      len(out_bal.encode("utf-8")) <= 2048 + 256,
+      str(len(out_bal.encode("utf-8"))))
+
 # ---------- config: rich-email keys ----------
 print("[config rich keys]")
 check("config: new defaults present",
