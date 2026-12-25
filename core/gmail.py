@@ -12,12 +12,12 @@ from email.mime.base import MIMEBase
 from email.utils import formatdate, make_msgid
 from googleapiclient.discovery import build
 
-from .sanitize import magic_image_mime
-
+from . import sanitize
 from .auth import get_credentials
-from .config import (ALLOWED_SENDERS, FAILED_LABEL, FROM_ADDRESS,
+from .config import (ALLOWED_SENDERS, AGENT_CWD, FAILED_LABEL, FROM_ADDRESS,
                      LABEL_COLORS, MAX_MESSAGES_PER_PASS, PROCESSED_LABEL,
                      SESSION_LABEL, STATUS_LABELS, UI_LABELS)
+from .sanitize import magic_image_mime
 
 log = logging.getLogger("email-agent")
 
@@ -117,36 +117,76 @@ _INLINE_IMAGE_SUBTYPES = ("png", "jpeg", "gif", "webp")
 _INLINE_READ_CHUNK = 64 * 1024
 
 
+def _image_root():
+    """Trusted workspace root for send-time image containment.
+
+    Bound to the daemon's own config — NEVER to the pending entry (a stored
+    dict is mutable/tamperable, and entries from before this check existed
+    carry no root at all). Legacy and forged entries alike are validated
+    against this root; an image outside it is skipped, the reply still sends.
+    """
+    return Path(AGENT_CWD).resolve()
+
+
+def _open_component_safely(root, parts):
+    """openat-style walk: every path component is opened relative to the
+    previous directory fd with O_NOFOLLOW, so a symlink swapped in ANY
+    position of the path (not just the final component) fails the open
+    instead of being followed. Returns the final component's fd; the caller
+    closes it. On failure the intermediate fds are closed and the error
+    propagates."""
+    current = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY,
+                            dir_fd=current)
+            os.close(current)
+            current = child
+        final = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current)
+        os.close(current)
+        return final
+    except BaseException:
+        os.close(current)
+        raise
+
+
 def _read_inline_image(img):
     """Read one inline image at SEND time, re-checking every gate.
 
     dispatch validated the file when the reply was built, but the pending
     store can retry a send much later — in between, the file (or a symlink
-    swapped in its place) can change. So the send-time read repeats the
-    gates: containment against the recorded workspace root, an O_NOFOLLOW
-    open of the RESOLVED path (a final-component symlink swap after
-    resolution then fails instead of following), a regular-file + size check
+    swapped in its place, at any depth) can change. So the send-time read
+    repeats the gates against TRUSTED state: containment against the config
+    bound workspace root (never the entry's own fields), a component-safe
+    O_NOFOLLOW openat walk from that root, a regular-file + size check
     BEFORE any bulk read, a chunked read with a hard cap, and a magic-byte
     recheck that the bytes really are the claimed image type. Returns the
-    bytes, or None when the image must be skipped.
+    bytes, or None when the image must be skipped (a bad image never sinks
+    the reply).
     """
     path = str(img.get("path") or "")
     mime = str(img.get("mime") or "")
-    root = str(img.get("root") or "")
     maintype, _, subtype = mime.partition("/")
     if maintype != "image" or subtype not in _INLINE_IMAGE_SUBTYPES:
         log.warning("inline image %s: unsupported mime %r; skipping", path, mime)
         return None
+    root = _image_root()
     try:
-        resolved = Path(path).resolve()
-        if root:
-            if not resolved.is_relative_to(Path(root).resolve()):
-                log.warning("inline image %s: outside the workspace root; "
-                            "skipping", path)
-                return None
-        fd = os.open(str(resolved), os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError as exc:
-        log.warning("inline image %s: cannot open (%s); skipping", path, exc)
+        p = Path(path)
+        if not p.is_absolute() or not p.is_relative_to(root):
+            log.warning("inline image %s: outside the trusted workspace root; "
+                        "skipping", path)
+            return None
+        rel_parts = p.relative_to(root).parts
+        if not rel_parts or ".." in rel_parts:
+            log.warning("inline image %s: invalid relative path; skipping", path)
+            return None
+        fd = _open_component_safely(root, rel_parts)
+    except (OSError, ValueError, RuntimeError) as exc:
+        # ELOOP (swapped/looping symlinks), ENOTDIR, EISDIR, bad paths —
+        # skip this image, keep delivering the reply
+        log.warning("inline image %s: cannot open safely (%s); skipping",
+                    path, exc)
         return None
     try:
         st = os.fstat(fd)
@@ -183,13 +223,14 @@ def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references,
     """Send an in-thread reply. With `html`, sends multipart/alternative
     (plain first, HTML second) so TUI-styled mail degrades gracefully.
 
-    With `inline_images` — [{"cid", "path", "mime", "root"?}, ...] as
-    produced by dispatch's image validation — the message becomes
-    multipart/related: the alternative part plus one inline image part per
-    entry, each with Content-ID: <cid> so the HTML can reference it as
-    cid:<cid>. Every image is re-validated at send time (see
-    _read_inline_image); entries that fail any gate are skipped with a
-    warning: a bad or missing image must never lose the reply.
+    With `inline_images` — [{"cid", "path", "mime"}, ...] as produced by
+    dispatch's image validation — the message becomes multipart/related:
+    the alternative part plus one inline image part per entry, each with
+    Content-ID: <cid> so the HTML can reference it as cid:<cid>. Every
+    image is re-validated at send time against the CONFIG-BOUND workspace
+    root (never the entry's own fields — see _read_inline_image), with
+    count/total budgets re-enforced; entries that fail any gate are skipped
+    with a warning: a bad or missing image must never lose the reply.
     """
     # folded headers from the original message may contain newlines, which
     # the email module rejects when re-setting them
@@ -224,10 +265,26 @@ def send_reply(svc, to_addr, subject, body, thread_id, in_reply_to, references,
         if html:
             inner.add_alternative(html, subtype="html")
         reply.attach(inner)
+        # send-time budgets: the entry list is fixed at validation, but files
+        # can grow (or entries be tampered with) before a retry — re-enforce
+        # the count and cumulative-size caps here too
+        attached = 0
+        total = 0
         for img in images:
+            if attached >= sanitize.IMAGES_MAX_COUNT:
+                log.warning("inline image count budget (%d) reached; "
+                            "skipping the rest", sanitize.IMAGES_MAX_COUNT)
+                break
             data = _read_inline_image(img)
             if data is None:
                 continue
+            if total + len(data) > sanitize.IMAGES_MAX_TOTAL:
+                log.warning("inline image %s exceeds the total budget "
+                            "(%d bytes); skipping", img.get("path"),
+                            sanitize.IMAGES_MAX_TOTAL)
+                continue
+            total += len(data)
+            attached += 1
             cid = str(img["cid"])
             maintype, _, subtype = str(img["mime"]).partition("/")
             part = MIMEBase(maintype, subtype)

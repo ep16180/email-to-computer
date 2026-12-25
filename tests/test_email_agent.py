@@ -4437,7 +4437,11 @@ finally:
 
 # ---------- send_reply: inline CID images ----------
 print("[send_reply images]")
+# send-time containment binds to the daemon config (gmail._image_root):
+# point it at the test workspace for this section
+_orig_img_root = core_gmail._image_root
 with tempfile.TemporaryDirectory() as td:
+    core_gmail._image_root = lambda td=td: Path(td)
     img = Path(td) / "chart.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
     svc = FakeSvc()
@@ -4482,6 +4486,7 @@ with tempfile.TemporaryDirectory() as td:
           and out.get_content_type() == "multipart/alternative"
           and not [p for p in out.walk() if p.get_content_maintype() == "image"],
           out.get_content_type())
+core_gmail._image_root = _orig_img_root
 
 # ---------- dispatch: inline image validation ----------
 print("[dispatch image validation]")
@@ -4576,15 +4581,18 @@ with tempfile.TemporaryDirectory() as td:
 # FIX 2 (MAJOR): send-time revalidation — the pending-retry window must not
 # trust the path validated minutes ago
 with tempfile.TemporaryDirectory() as td:
-    ws = Path(td) / "ws"
+    ws = (Path(td) / "ws").resolve()
     ws.mkdir()
     img = ws / "chart.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
     infos, _ = dispatch._collect_inline_images(["chart.png"], workspace=ws)
     entry = {"cid": infos[0]["cid"], "path": infos[0]["path"],
-             "mime": "image/png", "root": infos[0]["root"]}
-    outside = Path(td) / "outside.png"
+             "mime": "image/png"}
+    outside = (Path(td) / "outside.png").resolve()
     outside.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    # round 6: containment binds to the CONFIG root, never entry fields
+    _orig_root2 = core_gmail._image_root
+    core_gmail._image_root = lambda: ws
 
     def _sent_images(inline):
         svc = FakeSvc()
@@ -4619,6 +4627,113 @@ with tempfile.TemporaryDirectory() as td:
     # e) control: the untouched valid image still attaches
     imgs, _ = _sent_images([entry])
     check("fix2: valid image still attaches at send", len(imgs) == 1)
+    core_gmail._image_root = _orig_root2
+
+# ---------- round-6 verification fixes ----------
+print("[round6 fixes]")
+with tempfile.TemporaryDirectory() as td:
+    ws = (Path(td) / "ws").resolve()
+    ws.mkdir()
+    img = ws / "chart.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    outside = (Path(td) / "outside.png").resolve()
+    outside.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+
+    def _sent_images6(inline):
+        svc = FakeSvc()
+        core_gmail.send_reply(svc, "a@b.c", "s", "b", "t", None, None,
+                              html="x", inline_images=inline)
+        rawb = base64.urlsafe_b64decode(svc.u.msgs.sent[0]["raw"])
+        parsed = message_from_bytes(rawb)
+        return ([p for p in parsed.walk()
+                 if p.get_content_type() == "image/png"], parsed, rawb)
+
+    _orig_root6 = core_gmail._image_root
+    core_gmail._image_root = lambda: ws
+    try:
+        # FIX 5 (MAJOR): root-less legacy entries and forged root fields are
+        # validated against the CONFIG-bound root — never skipped-open
+        legacy = {"cid": "img1-out.png", "path": str(outside),
+                  "mime": "image/png"}  # no root key at all
+        imgs, _, _ = _sent_images6([legacy])
+        check("fix5: root-less entry outside root rejected", not imgs)
+        forged = {"cid": "img1-out.png", "path": str(outside),
+                  "mime": "image/png", "root": "/"}  # forged root field
+        imgs, _, _ = _sent_images6([forged])
+        check("fix5: forged root field ignored", not imgs)
+        imgs, _, _ = _sent_images6([{**legacy, "path": str(img)}])
+        check("fix5: in-root entry attaches regardless of root field",
+              len(imgs) == 1)
+
+        # FIX 6 (MAJOR): intermediate-directory symlink swap after validation
+        sub = ws / "sub"
+        sub.mkdir()
+        sub_img = sub / "real.png"
+        sub_img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+        sub_entry = {"cid": "img2-real.png", "path": str(sub_img),
+                     "mime": "image/png"}
+        imgs, _, _ = _sent_images6([sub_entry])
+        check("fix6: in-root subdir file attaches (control)", len(imgs) == 1)
+        outside_dir = (Path(td) / "outside_dir").resolve()
+        outside_dir.mkdir()
+        (outside_dir / "real.png").write_bytes(
+            b"\x89PNG\r\n\x1a\n" + b"\x00" * 96)
+        sub_img.unlink()
+        sub.rmdir()
+        os.symlink(outside_dir, sub)  # swap the DIRECTORY for a symlink
+        imgs, _, _ = _sent_images6([sub_entry])
+        check("fix6: intermediate dir symlink swap rejected", not imgs)
+        sub.unlink()
+        sub.mkdir()
+        (ws / "sub" / "real.png").write_bytes(
+            b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+
+        # FIX 6b: count + total budgets re-enforced at send time
+        many = []
+        for n in range(10):
+            f = ws / f"m{n}.png"
+            f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+            many.append({"cid": f"img{n}-m{n}.png", "path": str(f),
+                         "mime": "image/png"})
+        imgs, _, _ = _sent_images6(many)
+        check("fix6: send-time count cap (8) enforced",
+              len(imgs) == sanitize_mod.IMAGES_MAX_COUNT, str(len(imgs)))
+        orig_total = sanitize_mod.IMAGES_MAX_TOTAL
+        try:
+            sanitize_mod.IMAGES_MAX_TOTAL = 50  # 24B images: 2 fit, rest skip
+            imgs, _, _ = _sent_images6(many[:4])
+            check("fix6: send-time total budget enforced",
+                  0 < len(imgs) < 4, str(len(imgs)))
+        finally:
+            sanitize_mod.IMAGES_MAX_TOTAL = orig_total
+
+        # FIX 8 (MINOR): a symlink LOOP skips the image, never sinks the reply
+        os.symlink(ws / "loop_b.png", ws / "loop_a.png")
+        os.symlink(ws / "loop_a.png", ws / "loop_b.png")
+        loop_entry = {"cid": "img9-loop.png", "path": str(ws / "loop_a.png"),
+                      "mime": "image/png"}
+        imgs, parsed, _ = _sent_images6([loop_entry])
+        check("fix8: symlink loop skips image, reply survives",
+              not imgs and parsed.get_content_type() == "multipart/related")
+    finally:
+        core_gmail._image_root = _orig_root6
+
+# FIX 9 (MINOR): sanitizer note clamped to tiny caps
+out_tiny = sanitize_mod.sanitize_html("<p>" + "x" * 500 + "</p>",
+                                      max_output=64)
+check("fix9: tiny max_output clamps total",
+      len(out_tiny.encode("utf-8")) <= 64, str(len(out_tiny.encode("utf-8"))))
+out_zero = sanitize_mod.sanitize_html("<p>x</p>", max_output=0)
+check("fix9: zero cap -> empty output", out_zero.encode("utf-8") == b"",
+      repr(out_zero))
+
+# FIX 11 (NIT): extract_images limit is global across fences
+_refs11 = md_mod.extract_images(
+    "```email-image\n" + "\n".join(f"a{n}.png" for n in range(20)) + "\n```\n"
+    "```email-image\n" + "\n".join(f"b{n}.png" for n in range(20)) + "\n```",
+    limit=32)
+check("fix11: extract_images limit holds across fences",
+      len(_refs11) == 32, str(len(_refs11)))
 
 # FIX 3 (MINOR): CIDs with trailing newline/CR are rejected (fullmatch)
 with tempfile.TemporaryDirectory() as td:
@@ -4686,6 +4801,16 @@ if _panel_path.exists():
           and not admin_panel.csrf_ok("bogus", admin_panel.session_csrf(tok)))
     admin_panel.drop_session(tok)
     check("csrf: dropped session invalid", not admin_panel.session_valid(tok))
+    # fix10 (round 6): non-ASCII tokens compare as UTF-8 bytes — clean False,
+    # never a TypeError from compare_digest
+    _tok_csrf = admin_panel.issue_session()
+    try:
+        check("fix10: non-ASCII csrf rejected without raising",
+              admin_panel.csrf_ok(_tok_csrf, "ä") is False)
+    except TypeError as exc:
+        check("fix10: non-ASCII csrf rejected without raising", False,
+              repr(exc))
+    admin_panel.drop_session(_tok_csrf)
 
     with tempfile.TemporaryDirectory() as td:
         proot = Path(td)
@@ -4790,6 +4915,66 @@ if _panel_path.exists():
             check("panel e2e: traversal rejected", code in (403, 404), str(code))
             code, _, _ = req("/preview/nope.html", headers=auth)
             check("panel e2e: missing file 404", code == 404, str(code))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    # fix7 (round 6 MAJOR): preview uses the component-safe walk — a symlink
+    # swapped in after any resolve() is rejected, and the file read is chunked
+    # under the size cap (growth after fstat cannot slip past)
+    with tempfile.TemporaryDirectory() as td:
+        proot = Path(td)
+        ws = proot / "ws"
+        ws.mkdir()
+        good = ws / "page.html"
+        good.write_text("<h1>good</h1>")
+        (proot / "config.json").write_text(json.dumps(
+            {"panel_password": "pw7", "preview_root": str(ws)}))
+        server = admin_panel.ThreadingHTTPServer(
+            ("127.0.0.1", 0), admin_panel.make_handler(proot, None))
+        port = server.server_address[1]
+        th = _th_p.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+
+            def req7(path, data=None, headers=None, method=None):
+                r = urllib.request.Request(base_url + path, data=data,
+                                           headers=headers or {}, method=method)
+                try:
+                    with urllib.request.urlopen(r, timeout=10) as resp:
+                        return resp.status, dict(resp.headers), resp.read()
+                except urllib.error.HTTPError as e:
+                    return e.code, dict(e.headers), e.read()
+
+            code, hdrs, body = req7(
+                "/api/login",
+                data=json.dumps({"password": "pw7"}).encode(),
+                headers={"Content-Type": "application/json"})
+            cookie = hdrs.get("Set-Cookie", "").split(";")[0]
+            auth = {"Cookie": cookie}
+            code, _, body = req7("/preview/page.html", headers=auth)
+            check("fix7: preview serves a real file",
+                  code == 200 and b"<h1>good</h1>" in body, str(code))
+            # swap the file for a symlink pointing outside the root
+            secret = (Path(td) / "secret.html").resolve()
+            secret.write_text("<h1>secret</h1>")
+            good.unlink()
+            os.symlink(secret, good)
+            code, _, body = req7("/preview/page.html", headers=auth)
+            check("fix7: preview symlink swap rejected",
+                  code == 404 and b"secret" not in body, str(code))
+            # oversized file -> 413 (cap checked before AND during the read)
+            good.unlink()
+            big = ws / "big.html"
+            big.write_bytes(b"<h1>big</h1>"
+                            + b"x" * (admin_panel.PREVIEW_MAX_FILE + 1))
+            code, _, _ = req7("/preview/big.html", headers=auth)
+            check("fix7: oversized preview 413", code == 413, str(code))
+            # directory listing still works through the fd walk
+            code, _, body = req7("/preview/", headers=auth)
+            check("fix7: listing works after walk rewrite",
+                  code == 200 and b"big.html" in body, str(code))
         finally:
             server.shutdown()
             server.server_close()

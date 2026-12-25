@@ -53,6 +53,7 @@ import logging
 import mimetypes
 import os
 import secrets
+import stat
 import subprocess
 import sys
 import threading
@@ -833,11 +834,14 @@ def session_csrf(token):
 
 
 def csrf_ok(token, provided):
-    """Timing-safe check of a request's X-CSRF-Token against the session's."""
+    """Timing-safe check of a request's X-CSRF-Token against the session's.
+    Compared as UTF-8 bytes: compare_digest rejects non-ASCII str operands
+    (a crafted header would raise TypeError instead of getting a clean 403)."""
     rec = _session_record(token)
     if not rec or not provided:
         return False
-    return hmac.compare_digest(rec["csrf"], str(provided))
+    return hmac.compare_digest(rec["csrf"].encode("utf-8"),
+                               str(provided).encode("utf-8"))
 
 
 def drop_session(token):
@@ -944,50 +948,78 @@ def resolve_preview_path(base, rel):
     return candidate, None
 
 
-def render_preview_listing(base, target):
-    """Static HTML directory listing for the preview iframe (no scripts)."""
+def _open_component_safely(root, parts):
+    """openat-style walk from a directory fd: every component is opened
+    relative to the previous fd with O_NOFOLLOW, so a symlink swapped in
+    ANY position of the path fails the open instead of being followed.
+    Empty parts returns the root's own fd. The caller closes the fd."""
+    current = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)
+    if not parts:
+        return current
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY,
+                            dir_fd=current)
+            os.close(current)
+            current = child
+        final = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current)
+        os.close(current)
+        return final
+    except BaseException:
+        os.close(current)
+        raise
+
+
+def _preview_listing_entries(fd):
+    """[(name, is_dir, size)] for a directory fd — dirs first, case-insensitive,
+    dotfiles skipped. None when the fd cannot be listed."""
+    try:
+        names = os.listdir(fd)
+    except OSError:
+        return None
+    entries = []
+    for name in names:
+        if name.startswith("."):
+            continue
+        try:
+            st = os.stat(name, dir_fd=fd)
+        except OSError:
+            continue
+        entries.append((name, stat.S_ISDIR(st.st_mode),
+                        st.st_size if stat.S_ISREG(st.st_mode) else 0))
+    entries.sort(key=lambda e: (not e[1], e[0].lower()))
+    return entries
+
+
+def _render_listing(rel, entries):
+    """Static HTML listing for `rel` (a base-relative path, "." = root) from
+    pre-sorted (name, is_dir, size) entries. No scripts."""
     def esc(text):
         return _html_escape(str(text))
 
-    rel = str(target.relative_to(base))
+    rel_parts = [p for p in rel.split("/") if p and p != "."]
     rows = []
-    if rel and rel != ".":
+    if rel_parts:
         parent = str(Path(rel).parent)
         up = "/preview/" + "/".join(quote(seg) for seg in parent.split("/") if seg)
         rows.append(f'<li><a href="{up or "/preview/"}">↑ ..</a></li>')
     shown = 0
-    try:
-        children = sorted(target.iterdir(),
-                          key=lambda p: (not p.is_dir(), p.name.lower()))
-    except OSError:
-        children = []
-    for child in children:
-        if child.name.startswith("."):
-            continue
+    for name, is_dir, size in entries:
         shown += 1
         if shown > PREVIEW_LIST_LIMIT:
             rows.append('<li class="muted">… more entries omitted</li>')
             break
-        child_rel = child.relative_to(base)
-        href = "/preview/" + "/".join(quote(seg) for seg in child_rel.parts)
-        try:
-            is_dir = child.is_dir()
-        except OSError:
-            continue
+        href = "/preview/" + "/".join(quote(seg) for seg in rel_parts + [name])
         if is_dir:
             meta = '<span class="t">dir</span>'
         else:
-            try:
-                size = child.stat().st_size
-            except OSError:
-                size = 0
-            kind = child.suffix.lstrip(".").lower() or "file"
+            kind = Path(name).suffix.lstrip(".").lower() or "file"
             meta = (f'<span class="t">{esc(kind)}</span>'
                     f'<span class="s">{size:,} B</span>')
-        rows.append(f'<li><a href="{href}">{esc(child.name)}</a>{meta}</li>')
+        rows.append(f'<li><a href="{href}">{esc(name)}</a>{meta}</li>')
     if not rows:
         rows.append('<li class="muted">(empty)</li>')
-    where = esc(rel) if rel and rel != "." else "/"
+    where = esc(rel) if rel_parts else "/"
     return (
         '<!doctype html><html><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width">'
@@ -1005,6 +1037,34 @@ def render_preview_listing(base, target):
         '</style></head><body>'
         '<h1>preview: ' + where + '</h1><ul>' + "".join(rows) + '</ul>'
         '</body></html>')
+
+
+def render_preview_listing(base, target):
+    """Path-based listing builder (kept for tests/standalone use); the
+    request handler builds entries from an opened directory fd instead."""
+    rel = str(target.relative_to(base))
+    try:
+        children = sorted(target.iterdir(),
+                          key=lambda p: (not p.is_dir(), p.name.lower()))
+    except OSError:
+        children = []
+    entries = []
+    for child in children:
+        if child.name.startswith("."):
+            continue
+        try:
+            is_dir = child.is_dir()
+        except OSError:
+            continue
+        if is_dir:
+            size = 0
+        else:
+            try:
+                size = child.stat().st_size
+            except OSError:
+                size = 0
+        entries.append((child.name, is_dir, size))
+    return _render_listing(rel, entries)
 
 
 def _preview_headers():
@@ -1109,43 +1169,74 @@ class PanelHandler(BaseHTTPRequestHandler):
             self._preview_error(404, "preview root not configured or missing")
             return
         route = urlparse(self.path)
-        rel = unquote(route.path[len("/preview"):]).lstrip("/")
-        target, err = resolve_preview_path(base, rel)
-        if target is None:
-            log.info("preview %r REJECTED (%s) from %s", rel[:200], err, ip)
-            self._preview_error(403 if "escapes" in (err or "") else 404,
-                                err or "not found")
+        rel = unquote(route.path[len("/preview"):])
+        if len(rel) > 4096 or "\x00" in rel:
+            self._preview_error(404, "invalid path")
             return
-        if target.is_dir():
-            # %r: the path comes from a URL — never log it with %s (a
-            # newline in it would forge log lines)
-            log.info("preview listing %r from %s", rel[:200] or "/", ip)
-            self._send(200, render_preview_listing(base, target), "text/html",
-                       extra_headers=_preview_headers())
+        parts = [p for p in rel.split("/") if p and p != "."]
+        if ".." in parts:
+            log.info("preview %r REJECTED (escapes) from %s", rel[:200], ip)
+            self._preview_error(403, "path escapes the preview root")
             return
-        if not target.is_file():
+        if len(parts) > 64:
+            self._preview_error(404, "path too deep")
+            return
+        # component-safe walk from the base directory fd: a symlink swapped
+        # in anywhere along the path fails the open instead of being followed
+        try:
+            fd = _open_component_safely(base, parts)
+        except (OSError, ValueError, RuntimeError) as exc:
+            log.info("preview %r REJECTED (%s) from %s", rel[:200], exc, ip)
             self._preview_error(404, "not found")
             return
         try:
-            size = target.stat().st_size
-        except OSError:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                # %r: the path comes from a URL — never log it with %s (a
+                # newline in it would forge log lines)
+                log.info("preview listing %r from %s", rel[:200] or "/", ip)
+                entries = _preview_listing_entries(fd)
+                if entries is None:
+                    self._preview_error(404, "not found")
+                    return
+                self._send(200, _render_listing("/".join(parts) or ".",
+                                                entries),
+                           "text/html", extra_headers=_preview_headers())
+                return
+            if not stat.S_ISREG(st.st_mode):
+                self._preview_error(404, "not found")
+                return
+            if st.st_size > PREVIEW_MAX_FILE:
+                self._preview_error(413, "file exceeds the preview size limit "
+                                         f"({PREVIEW_MAX_FILE // (1024 * 1024)} MB)")
+                return
+            # chunked read with the cap rechecked DURING the read (a file
+            # growing after fstat cannot slip an unbounded read past us)
+            chunks, total = [], 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > PREVIEW_MAX_FILE:
+                    self._preview_error(413, "file exceeds the preview size "
+                                             "limit")
+                    return
+                chunks.append(chunk)
+            data = b"".join(chunks)
+        except OSError as exc:
+            log.info("preview %r read failed (%s) from %s", rel[:200], exc, ip)
             self._preview_error(404, "not found")
             return
-        if size > PREVIEW_MAX_FILE:
-            self._preview_error(413, "file exceeds the preview size limit "
-                                     f"({PREVIEW_MAX_FILE // (1024 * 1024)} MB)")
-            return
-        try:
-            data = target.read_bytes()
-        except OSError:
-            self._preview_error(404, "not found")
-            return
-        if target.suffix.lower() in (".html", ".htm"):
+        finally:
+            os.close(fd)
+        name = parts[-1] if parts else ""
+        if Path(name).suffix.lower() in (".html", ".htm"):
             ctype = "text/html"
         else:
-            ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
         log.info("preview %r from %s: %s (%d bytes)", rel[:200] or "/", ip,
-                 ctype, size)
+                 ctype, total)
         self._send(200, data, ctype, extra_headers=_preview_headers())
 
     def do_GET(self):

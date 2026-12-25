@@ -58,13 +58,15 @@ def extract_images(text, limit=32):
 
     def take(lines):
         for ln in lines:
+            # checked BEFORE appending: the limit is global across fences,
+            # so a later fence must not slip one extra ref past it
+            if len(refs) >= limit:
+                return
             ref = normalize_image_ref(ln)
             if not ref or ref.startswith("#") or ref in seen:
                 continue
             seen.add(ref)
             refs.append(ref)
-            if len(refs) >= limit:
-                return
 
     for line in str(text or "").splitlines():
         m = _FENCE_RE.match(line)

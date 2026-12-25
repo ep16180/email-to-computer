@@ -198,7 +198,8 @@ def _collect_inline_images(refs, workspace=None):
             continue
         try:
             resolved = (workspace / ref).resolve()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
+            # RuntimeError: symlink loops; ValueError: embedded NULs
             reject("unresolvable path")
             continue
         if not resolved.is_relative_to(root):
@@ -232,9 +233,10 @@ def _collect_inline_images(refs, workspace=None):
             reject(f"content is not a valid {mime.split('/', 1)[1]} image")
             continue
         base = _CID_NAME_RE.sub("_", resolved.name)[:48] or "image"
+        # NOTE: no "root" here — send-time containment binds to the daemon's
+        # config (gmail._image_root), never to fields of the stored entry
         infos.append({"ref": ref, "path": str(resolved),
-                      "cid": f"img{len(infos) + 1}-{base}", "mime": mime,
-                      "root": str(root)})
+                      "cid": f"img{len(infos) + 1}-{base}", "mime": mime})
         total += size
     if len(refs) > sanitize.IMAGES_MAX_COUNT:
         for ref in refs[sanitize.IMAGES_MAX_COUNT:]:
@@ -707,8 +709,7 @@ def _handle_message(svc, ref, labels, thread_sessions, backend):
             image_infos = {i["ref"]: i["cid"] for i in infos}
             image_notes = notes
             images_for_send = [{"cid": i["cid"], "path": i["path"],
-                                "mime": i["mime"], "root": i["root"]}
-                               for i in infos]
+                                "mime": i["mime"]} for i in infos]
         except Exception:
             log.exception("image collection failed; replying without images")
             image_infos, image_notes, images_for_send = {}, {}, []
