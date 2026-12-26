@@ -51,7 +51,6 @@ import argparse
 import hmac
 import json
 import logging
-import mimetypes
 import os
 import secrets
 import stat
@@ -918,6 +917,29 @@ def cleared_cookie():
 PREVIEW_MAX_FILE = 10 * 1024 * 1024
 PREVIEW_LIST_LIMIT = 2000
 PREVIEW_CSP = "sandbox allow-scripts"
+PREVIEW_MIME_TYPES = {
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".css": "text/css",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".json": "application/json",
+    ".txt": "text/plain",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".pdf": "application/pdf",
+}
+
+
+def _preview_content_type(name):
+    """Return a fixed MIME type for a preview filename, never request text."""
+    return PREVIEW_MIME_TYPES.get(Path(name).suffix.lower(),
+                                  "application/octet-stream")
 
 
 def preview_base(root):
@@ -1051,8 +1073,17 @@ def _walk_from_fd(root_fd, parts):
     followed. The root fd is never closed here (it is pinned); intermediate
     fds are closed on success and failure; the returned final fd belongs to
     the caller."""
-    if not parts:
-        raise ValueError("empty path")
+    # Validate at this boundary as well as in the HTTP handler. Each component
+    # must be a single, ordinary name; never turn this helper into a general
+    # path join for callers that have not performed their own validation.
+    if not isinstance(parts, (list, tuple)) or not parts:
+        raise ValueError("invalid path components")
+    for part in parts:
+        if (not isinstance(part, str) or not part
+                or part in (".", "..")
+                or "/" in part or "\\" in part or "\x00" in part
+                or os.path.isabs(part) or os.path.splitdrive(part)[0]):
+            raise ValueError("invalid path component")
     owned = []
     current = root_fd
     try:
@@ -1190,6 +1221,23 @@ def _preview_headers():
 # ---------------------------------------------------------------------------
 
 
+def _validated_header(name, value):
+    """Return a header pair safe for BaseHTTPRequestHandler.
+
+    Reject line breaks instead of trying to sanitize them: silently changing a
+    header value can change its meaning. Header names also reject whitespace,
+    colons, and control characters.
+    """
+    if (not isinstance(name, str) or not name
+            or ":" in name
+            or any(ord(c) <= 32 or ord(c) == 127 for c in name)):
+        raise ValueError("invalid HTTP header name")
+    value = str(value)
+    if "\r" in value or "\n" in value:
+        raise ValueError("invalid HTTP header value")
+    return name, value
+
+
 class PanelHandler(BaseHTTPRequestHandler):
     root = ROOT
     log_path_override = None
@@ -1202,11 +1250,18 @@ class PanelHandler(BaseHTTPRequestHandler):
               extra_headers=()):
         if isinstance(body, str):
             body = body.encode()
+        # Validate before writing the status line or any headers. In particular,
+        # never allow a future caller to inject CR/LF through content_type or
+        # an extra header.
+        content_type = _validated_header(
+            "Content-Type", f"{content_type}; charset=utf-8")[1]
+        validated_extra = [_validated_header(name, value)
+                           for name, value in extra_headers]
         self.send_response(code)
-        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        for name, value in extra_headers:
+        for name, value in validated_extra:
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
@@ -1350,10 +1405,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             if own_fd:
                 os.close(fd)
         name = parts[-1] if parts else ""
-        if Path(name).suffix.lower() in (".html", ".htm"):
-            ctype = "text/html"
-        else:
-            ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        ctype = _preview_content_type(name)
         log.info("preview %r from %s: %s (%d bytes)", rel[:200] or "/", ip,
                  ctype, total)
         self._send(200, data, ctype, extra_headers=_preview_headers())

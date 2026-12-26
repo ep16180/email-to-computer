@@ -48,7 +48,20 @@ def check(name, cond, detail=""):
         print(f"  ok   {name}")
     else:
         FAIL += 1
-        print(f"  FAIL {name} {detail}")
+        # Details can contain credentials or other sensitive values. Keep them
+        # out of terminal and CI logs; callers can report safe summaries instead.
+        print(f"  FAIL {name}")
+
+# Verify that failure details cannot leak through the shared test helper.
+import contextlib as _contextlib
+import io as _io
+_saved_pass, _saved_fail = PASS, FAIL
+_capture = _io.StringIO()
+with _contextlib.redirect_stdout(_capture):
+    check("intentional failure for output-safety test", False, "sentinel-secret")
+PASS, FAIL = _saved_pass, _saved_fail
+check("test helper suppresses sensitive failure details",
+      "sentinel-secret" not in _capture.getvalue())
 
 # ---------- config ----------
 print("[config]")
@@ -3881,11 +3894,14 @@ if _panel_path.exists():
     check("redact_secret: shows a length hint",
           f"({len(_secret)} chars)" in _red, _red)
 
+    from unittest import mock as _mock
+
     with tempfile.TemporaryDirectory() as tdPanel:
         pdir = Path(tdPanel)
-        (pdir / "config.json").write_text(json.dumps({
-            "command_token": _secret, "agent": "opencode"}))
-        _view = admin_panel.config_view(pdir)
+        with _mock.patch.object(
+                admin_panel, "read_config_file",
+                return_value={"command_token": _secret, "agent": "opencode"}):
+            _view = admin_panel.config_view(pdir)
         check("config_view: token reported set",
               _view["command_token_set"] is True)
         check("config_view: token value redacted, never raw",
@@ -5052,6 +5068,46 @@ if _panel_path.exists():
         check("preview: listing links + escapes names",
               "index.html" in listing and "&lt;x&gt;" in listing
               and "<script" not in listing.lower(), listing[:200])
+
+    check("preview MIME lookup uses fixed types",
+          admin_panel._preview_content_type("index.html") == "text/html"
+          and admin_panel._preview_content_type("image.png") == "image/png"
+          and admin_panel._preview_content_type("file.unknown")
+              == "application/octet-stream"
+          and admin_panel._preview_content_type("x.html\r\nX-Evil: y")
+              == "application/octet-stream")
+
+    def _walk_rejected(parts):
+        try:
+            admin_panel._walk_from_fd(-1, parts)
+        except ValueError:
+            return True
+        except OSError:
+            return False
+        return False
+
+    check("preview walk rejects parent components in intermediate path",
+          _walk_rejected(["sub", "..", "file"]))
+    check("preview walk rejects parent components in final path",
+          _walk_rejected(["sub", ".."]))
+    check("preview walk rejects absolute, separator, and NUL components",
+          _walk_rejected(["/etc"])
+          and _walk_rejected(["sub", "bad\\name"])
+          and _walk_rejected(["bad\x00name"]))
+
+    def _header_rejected(name, value):
+        try:
+            admin_panel._validated_header(name, value)
+        except ValueError:
+            return True
+        return False
+
+    check("panel headers reject response splitting",
+          _header_rejected("Content-Type", "text/html\r\nX-Evil: yes")
+          and _header_rejected("X-Test\r\nX-Evil", "ok")
+          and _header_rejected("X-Test", "ok\nX-Evil: yes"))
+    check("panel headers accept ordinary values",
+          admin_panel._validated_header("X-Test", "ok") == ("X-Test", "ok"))
 
     import threading as _th_p
     import urllib.error
