@@ -3862,6 +3862,14 @@ if _panel_path.exists():
     admin_panel = _ilu.module_from_spec(_spec)
     _spec.loader.exec_module(admin_panel)
 
+    _admin_dir = _panel_path.parent
+    _index_html = (_admin_dir / "index.html").read_text()
+    _login_html = (_admin_dir / "login.html").read_text()
+    check("panel icon: favicon + browser artwork on both pages",
+          all('<link rel="icon" href="/favicon.svg" type="image/svg+xml">' in page
+              and 'src="/favicon.svg" class="browser-icon"' in page
+              for page in (_index_html, _login_html)))
+
     check("redact_secret: None stays None",
           admin_panel.redact_secret(None) is None)
     check("redact_secret: empty stays empty",
@@ -5073,6 +5081,11 @@ if _panel_path.exists():
                 except urllib.error.HTTPError as e:
                     return e.code, dict(e.headers), e.read()
 
+            code, hdrs, body = req("/favicon.svg")
+            check("panel e2e: browser icon is public SVG",
+                  code == 200
+                  and hdrs.get("Content-Type", "").startswith("image/svg+xml")
+                  and b"<svg" in body and b"script" not in body.lower(), str(code))
             code, _, _ = req("/preview/")
             check("panel e2e: preview requires auth", code == 401, str(code))
             code, _, _ = req("/api/login",

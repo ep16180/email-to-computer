@@ -8,6 +8,7 @@ sign-in sets an HttpOnly session cookie (24 h, in-memory); failed logins are
 throttled per IP.
 
     GET  /login            sign-in page (served instead of the dashboard)
+    GET  /favicon.svg      browser icon (public, also used by the login page)
     POST /api/login        {"password": "..."} → session cookie + CSRF token
     POST /api/logout       drop the session
     GET  /                 the dashboard (requires a session)
@@ -1361,7 +1362,10 @@ class PanelHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         route = parsed.path
         try:
-            if route == "/login":
+            if route == "/favicon.svg":
+                self._send(200, (HERE / "browser.svg").read_bytes(),
+                           "image/svg+xml")
+            elif route == "/login":
                 self._send(200, (HERE / "login.html").read_bytes(),
                            "text/html")
             elif not self._authenticated():

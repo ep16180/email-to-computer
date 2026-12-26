@@ -609,7 +609,7 @@ email-agent/
 │   ├── commands.py    #   reply commands (/status /sessions /open /tail /stop /help)
 │   ├── approval_gate.py  # PreToolUse hook: writes a request, waits for a decision
 │   └── approvals.py   #   bridges approval requests/decisions to the email thread
-├── admin/             # local admin dashboard: panel.py + index.html + login.html
+├── admin/             # local admin dashboard: panel.py + index.html + login.html + browser.svg
 ├── tests/
 │   └── test_email_agent.py   # offline test suite (no network, no mailbox)
 ├── setup.sh           # venv + deps + config scaffold

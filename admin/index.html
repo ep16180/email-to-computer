@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Email Agent — Admin Panel</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <style>
   /* Apple design language per DESIGN.md (apple.com): Snow background, Charcoal
      text, Vivid Blue accent, SF Pro type ramp, pill controls, flat surfaces
@@ -43,6 +44,7 @@
     letter-spacing: -0.02em; color: var(--ink);
   }
   header h1 .muted { font-weight: 400; }
+  .browser-icon { width: 30px; height: 30px; flex: none; }
   .chip {
     display: inline-flex; align-items: center; gap: 6px;
     padding: 4px 12px; border-radius: 9999px; font-size: 12px;
@@ -170,6 +172,7 @@
 </head>
 <body>
 <header>
+  <img src="/favicon.svg" class="browser-icon" alt="" width="30" height="30">
   <h1>Email Agent <span class="muted">admin panel</span></h1>
   <span class="chip">v<span id="version">…</span></span>
   <span class="chip"><span class="dot off" id="daemon-dot"></span><span id="daemon-text">checking…</span></span>
